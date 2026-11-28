@@ -260,22 +260,19 @@ async fn git_plumbing(
         .map_err(|e| Status::internal(format!("failed to run git: {e}")))
 }
 
-/// Land a change onto a target branch: a fast-forward when it already builds on
-/// the tip, otherwise (unless `fast_forward_only`) a merge commit parented on
-/// both whose tree is the change's. Histories with no common ancestor are
-/// always refused, and with `fast_forward_only` a diverged target is refused
-/// too; a refusal leaves the target untouched and returns an empty sha with
-/// mode "unrelated-histories" or "out-of-date". Uses real git plumbing
-/// (`merge-base`, `commit-tree`, atomic `update-ref`). Returns (resulting target
-/// tip, mode).
+/// Land a change onto a target branch, by fast-forward only: the target
+/// advances to the change only when its tip is an ancestor of it. A target that
+/// has moved on without the change is refused ("out-of-date") and one sharing
+/// no history with it ("unrelated-histories"); a refusal leaves the target
+/// untouched and returns an empty sha. There is deliberately no merge-commit
+/// path: taking the change's tree over a diverged target would silently drop
+/// work only the target has, and a real three-way merge does not exist yet.
+/// Uses real git plumbing (`merge-base`, atomic `update-ref`). Returns
+/// (resulting target tip, mode).
 async fn merge_change(
     repo_path: &std::path::Path,
     commit_oid: &str,
     target_branch: &str,
-    author_name: &str,
-    author_email: &str,
-    message: &str,
-    fast_forward_only: bool,
 ) -> Result<(String, String), Status> {
     if !is_revision_arg(commit_oid) || !is_revision_arg(target_branch) {
         return Err(Status::invalid_argument("invalid commit or branch"));
@@ -319,64 +316,13 @@ async fn merge_change(
         return Ok((commit_oid.to_string(), "fast-forward".to_string()));
     }
 
-    // Diverged. Histories that share nothing are never merged: the target's
-    // tree would be replaced wholesale
+    // Diverged: refused, the target is never rewritten
     let base = git_plumbing(repo_path, &["merge-base", &target_sha, commit_oid]).await?;
     match base.status.code() {
-        Some(0) => {}
-        Some(1) => return Ok((String::new(), "unrelated-histories".to_string())),
-        _ => return Err(Status::not_found("change commit not found")),
+        Some(0) => Ok((String::new(), "out-of-date".to_string())),
+        Some(1) => Ok((String::new(), "unrelated-histories".to_string())),
+        _ => Err(Status::not_found("change commit not found")),
     }
-    if fast_forward_only {
-        return Ok((String::new(), "out-of-date".to_string()));
-    }
-
-    // A merge commit whose tree IS the change's tree, parented on both
-    let tree = git_plumbing(
-        repo_path,
-        &["rev-parse", "--verify", &format!("{commit_oid}^{{tree}}")],
-    )
-    .await?;
-    if !tree.status.success() {
-        return Err(Status::not_found("change commit not found"));
-    }
-    let change_tree = String::from_utf8_lossy(&tree.stdout).trim().to_string();
-
-    let created = tokio::process::Command::new("git")
-        .arg("--git-dir")
-        .arg(repo_path)
-        .args([
-            "commit-tree",
-            &change_tree,
-            "-p",
-            &target_sha,
-            "-p",
-            commit_oid,
-            "-m",
-            message,
-        ])
-        .env("GIT_AUTHOR_NAME", author_name)
-        .env("GIT_AUTHOR_EMAIL", author_email)
-        .env("GIT_COMMITTER_NAME", author_name)
-        .env("GIT_COMMITTER_EMAIL", author_email)
-        .output()
-        .await
-        .map_err(|e| Status::internal(format!("failed to run git: {e}")))?;
-    if !created.status.success() {
-        return Err(Status::internal("failed to create the merge commit"));
-    }
-    let merge_sha = String::from_utf8_lossy(&created.stdout).trim().to_string();
-
-    let updated = git_plumbing(
-        repo_path,
-        &["update-ref", &target_ref, &merge_sha, &target_sha],
-    )
-    .await?;
-    if !updated.status.success() {
-        return Err(Status::internal("failed to advance the target branch"));
-    }
-
-    Ok((merge_sha, "merge-commit".to_string()))
 }
 
 /// Map a storage-layer error to a gRPC status. A missing repository, ref,
@@ -1430,16 +1376,9 @@ impl git_service_server::GitService for GitServiceImpl {
             .ok_or_else(|| Status::invalid_argument("repository required"))?;
 
         let repo_path = self.config.repo_path(&repo.owner, &repo.name);
-        let (sha, mode) = merge_change(
-            &repo_path,
-            &req.commit_oid,
-            &req.target_branch,
-            &req.author_name,
-            &req.author_email,
-            &req.message,
-            req.fast_forward_only,
-        )
-        .await?;
+        // Landing is always fast-forward only; fast_forward_only is accepted
+        // for wire compatibility and changes nothing
+        let (sha, mode) = merge_change(&repo_path, &req.commit_oid, &req.target_branch).await?;
 
         Ok(Response::new(MergeChangeResponse { sha, mode }))
     }
@@ -2073,7 +2012,7 @@ mod merge_change_tests {
     }
 
     #[tokio::test]
-    async fn merge_change_covers_all_three_modes() {
+    async fn merge_change_fast_forwards_or_refuses() {
         let storage = tempdir().unwrap();
         let bare = storage.path().join("o").join("r.git");
         git(
@@ -2109,9 +2048,7 @@ mod merge_change_tests {
         );
 
         // fast-forward: main (A) is an ancestor of B
-        let (sha, mode) = merge_change(&bare, &b, "main", "t", "t@t", "m", false)
-            .await
-            .unwrap();
+        let (sha, mode) = merge_change(&bare, &b, "main").await.unwrap();
         assert_eq!(mode, "fast-forward");
         assert_eq!(sha, b);
         assert_eq!(
@@ -2123,9 +2060,7 @@ mod merge_change_tests {
         );
 
         // already-merged: A is now contained in main (B)
-        let (sha, mode) = merge_change(&bare, &a, "main", "t", "t@t", "m", false)
-            .await
-            .unwrap();
+        let (sha, mode) = merge_change(&bare, &a, "main").await.unwrap();
         assert_eq!(mode, "already-merged");
         assert_eq!(sha, b);
 
@@ -2145,39 +2080,12 @@ mod merge_change_tests {
             ],
         );
 
-        // merge-commit: main (B) and C diverged -> a merge commit whose tree is C's
-        let (sha, mode) = merge_change(&bare, &c, "main", "t", "t@t", "landing", false)
-            .await
-            .unwrap();
-        assert_eq!(mode, "merge-commit");
+        // diverged: main (B) and C diverged -> refused, main untouched (no
+        // merge commit taking C's tree over B's work)
+        let (sha, mode) = merge_change(&bare, &c, "main").await.unwrap();
+        assert_eq!((sha.as_str(), mode.as_str()), ("", "out-of-date"));
         let bare_s = bare.to_str().unwrap();
-        assert_eq!(ok(None, &["--git-dir", bare_s, "rev-parse", "main"]), sha);
-        // its tree is the change's tree, wholesale
-        assert_eq!(
-            ok(
-                None,
-                &["--git-dir", bare_s, "rev-parse", &format!("{sha}^{{tree}}")]
-            ),
-            ok(
-                None,
-                &["--git-dir", bare_s, "rev-parse", &format!("{c}^{{tree}}")]
-            )
-        );
-        // parented on the old target tip then the change
-        assert_eq!(
-            ok(
-                None,
-                &["--git-dir", bare_s, "rev-parse", &format!("{sha}^1")]
-            ),
-            b
-        );
-        assert_eq!(
-            ok(
-                None,
-                &["--git-dir", bare_s, "rev-parse", &format!("{sha}^2")]
-            ),
-            c
-        );
+        assert_eq!(ok(None, &["--git-dir", bare_s, "rev-parse", "main"]), b);
     }
 
     #[tokio::test]
@@ -2213,27 +2121,18 @@ mod merge_change_tests {
 
         let main = || ok(None, &["--git-dir", &bare_s, "rev-parse", "main"]);
 
-        // Fast-forward only: a diverged target is out of date, not rewritten
-        let (sha, mode) = merge_change(&bare, &change, "main", "t", "t@t", "m", true)
-            .await
-            .unwrap();
+        // A diverged target is out of date, not rewritten
+        let (sha, mode) = merge_change(&bare, &change, "main").await.unwrap();
         assert_eq!((sha.as_str(), mode.as_str()), ("", "out-of-date"));
         assert_eq!(main(), main_tip);
 
-        // Unrelated histories are refused in either mode
-        for fast_forward_only in [true, false] {
-            let (sha, mode) =
-                merge_change(&bare, &orphan, "main", "t", "t@t", "m", fast_forward_only)
-                    .await
-                    .unwrap();
-            assert_eq!((sha.as_str(), mode.as_str()), ("", "unrelated-histories"));
-            assert_eq!(main(), main_tip);
-        }
+        // Unrelated histories are refused
+        let (sha, mode) = merge_change(&bare, &orphan, "main").await.unwrap();
+        assert_eq!((sha.as_str(), mode.as_str()), ("", "unrelated-histories"));
+        assert_eq!(main(), main_tip);
 
         // A fast-forward is still allowed
-        let (sha, mode) = merge_change(&bare, &main_tip, "main", "t", "t@t", "m", true)
-            .await
-            .unwrap();
+        let (sha, mode) = merge_change(&bare, &main_tip, "main").await.unwrap();
         assert_eq!(mode, "already-merged");
         assert_eq!(sha, main_tip);
     }
