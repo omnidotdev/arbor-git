@@ -200,9 +200,9 @@ mod tests {
             ref_patterns: None,
             path_patterns: None,
         };
-        assert!(
-            evaluate_receive_pack(&unconfined, &[update("refs/heads/main", &["any/where.rs"])])
-                .is_empty()
+        assert_eq!(
+            evaluate_receive_pack(&unconfined, &[update("refs/heads/main", &["any/where.rs"])]),
+            []
         );
 
         // ref confinement: a ref outside the globs is refused
@@ -227,17 +227,18 @@ mod tests {
         assert!(rejected[0].reason.contains("lib/b.rs"));
 
         // in-bounds ref and paths: allowed
-        assert!(
+        assert_eq!(
             evaluate_receive_pack(
                 &path_confined,
                 &[update("refs/heads/agent/x", &["src/a.rs", "src/deep/b.rs"])]
-            )
-            .is_empty()
+            ),
+            []
         );
 
         // a deletion carries no paths, so it is judged on its ref alone
-        assert!(
-            evaluate_receive_pack(&path_confined, &[update("refs/heads/agent/x", &[])]).is_empty()
+        assert_eq!(
+            evaluate_receive_pack(&path_confined, &[update("refs/heads/agent/x", &[])]),
+            []
         );
     }
 }

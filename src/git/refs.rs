@@ -144,7 +144,7 @@ impl RefService {
             })?;
 
         // Create the branch reference
-        let ref_name = format!("refs/heads/{branch_name}");
+        let ref_name = qualified_ref_name("refs/heads/", branch_name)?;
         repo.reference(
             ref_name.as_str(),
             target_id.detach(),
@@ -171,22 +171,23 @@ impl RefService {
         })
     }
 
-    /// Delete a branch
+    /// Delete a branch.
+    ///
+    /// `branch_name` is a short name: this always adds `refs/heads/` itself and
+    /// refuses an already qualified name, so it can never delete a tag or any
+    /// other ref. The branch HEAD points to (the default branch) is never
+    /// deleted, forced or not.
     #[instrument(skip(self))]
     pub fn delete_branch(
         &self,
         owner: &str,
         name: &str,
         branch_name: &str,
-        force: bool,
+        _force: bool,
     ) -> Result<bool> {
         let repo = open_repo_by_name(&self.config, owner, name)?;
 
-        let ref_name = if branch_name.starts_with("refs/") {
-            branch_name.to_string()
-        } else {
-            format!("refs/heads/{branch_name}")
-        };
+        let ref_name = qualified_ref_name("refs/heads/", branch_name)?;
 
         // Check if branch exists
         let reference = repo
@@ -195,10 +196,9 @@ impl RefService {
                 reference: branch_name.to_string(),
             })?;
 
-        // Don't allow deleting default branch unless forced
-        if !force
-            && let Ok(Some(head_ref)) = repo.head_ref()
-            && head_ref.name().as_bstr() == ref_name.as_bytes()
+        // Never delete the branch HEAD points to, even while it is unborn
+        if let Ok(Some(head_name)) = repo.head_name()
+            && head_name.as_bstr() == ref_name.as_bytes()
         {
             return Err(GitError::InvalidRef {
                 reference: "Cannot delete the default branch".to_string(),
@@ -255,7 +255,7 @@ impl RefService {
                 reference: target.to_string(),
             })?;
 
-        let ref_name = format!("refs/tags/{tag_name}");
+        let ref_name = qualified_ref_name("refs/tags/", tag_name)?;
 
         // For now, create lightweight tags
         // TODO: Support annotated tags with gitoxide when API stabilizes
@@ -281,11 +281,9 @@ impl RefService {
     pub fn delete_tag(&self, owner: &str, name: &str, tag_name: &str) -> Result<bool> {
         let repo = open_repo_by_name(&self.config, owner, name)?;
 
-        let ref_name = if tag_name.starts_with("refs/") {
-            tag_name.to_string()
-        } else {
-            format!("refs/tags/{tag_name}")
-        };
+        // Always a tag: an already qualified name is refused, so this can
+        // never delete a branch
+        let ref_name = qualified_ref_name("refs/tags/", tag_name)?;
 
         let reference = repo
             .find_reference(&ref_name)
@@ -307,6 +305,27 @@ pub struct GitSignature {
     pub email: String,
     pub timestamp: i64,
     pub offset_minutes: i32,
+}
+
+/// Qualify a short branch or tag name under `prefix` (`refs/heads/` or
+/// `refs/tags/`). Refuses an empty name, one that is already qualified (starts
+/// with `refs/`), `HEAD`, one that reads as an option, and any result that is
+/// not a valid ref name, so a crafted name such as `refs/heads/master` passed
+/// as a tag can never address a ref of another kind
+fn qualified_ref_name(prefix: &str, short_name: &str) -> Result<String> {
+    let invalid = || GitError::InvalidRef {
+        reference: short_name.to_string(),
+    };
+    if short_name.is_empty()
+        || short_name.starts_with("refs/")
+        || short_name == "HEAD"
+        || short_name.starts_with('-')
+    {
+        return Err(invalid());
+    }
+    let full = format!("{prefix}{short_name}");
+    gix::refs::FullName::try_from(full.as_str()).map_err(|_| invalid())?;
+    Ok(full)
 }
 
 fn determine_ref_type(full_name: &str) -> RefType {
@@ -341,6 +360,45 @@ fn glob_match(s: &str, pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_names_never_cross_ref_kinds() {
+        assert_eq!(
+            qualified_ref_name("refs/heads/", "feature/x").unwrap(),
+            "refs/heads/feature/x"
+        );
+        assert_eq!(
+            qualified_ref_name("refs/tags/", "v1.0.0").unwrap(),
+            "refs/tags/v1.0.0"
+        );
+        for crafted in [
+            "",
+            "refs/heads/master",
+            "refs/tags/v1",
+            "refs/",
+            "HEAD",
+            "-x",
+            "a..b",
+            "a b",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "a[",
+            "a\\b",
+            "a/",
+            "a.lock",
+            ".hidden",
+            "a@{1}",
+            "a//b",
+        ] {
+            assert!(
+                qualified_ref_name("refs/tags/", crafted).is_err(),
+                "{crafted:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_glob_match() {

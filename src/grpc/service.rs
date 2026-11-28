@@ -7,7 +7,7 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, instrument};
 
 use crate::git::{
-    StorageConfig,
+    GitError, StorageConfig,
     commits::CommitService,
     diff::DiffService,
     operations::OperationsService,
@@ -17,19 +17,22 @@ use crate::git::{
 };
 use crate::proto::{
     AdvertiseRefsRequest, AdvertiseRefsResponse, BlobChunk, BlobInfo, CheckObjectsExistRequest,
-    CheckObjectsExistResponse, CherryPickRequest, CherryPickResponse, Commit, CreateBranchRequest,
-    CreateBranchResponse, CreateTagRequest, CreateTagResponse, DeleteBranchRequest,
-    DeleteBranchResponse, DeleteRepositoryRequest, DeleteRepositoryResponse, DeleteTagRequest,
-    DeleteTagResponse, DiffEntry, DiffLineType, DiffStatus, FileDiff, GetBlobInfoRequest,
-    GetBlobRequest, GetCommitAncestorsRequest, GetCommitLogRequest, GetCommitRequest,
-    GetDiffRequest, GetFileDiffRequest, GetRepositoryInfoRequest, GetTreeRequest, GetTreeResponse,
-    GitSignature, InitRepositoryRequest, InitRepositoryResponse, ListRefsRequest, ListRefsResponse,
+    CheckObjectsExistResponse, CherryPickRequest, CherryPickResponse, CloneRepositoryRequest,
+    CloneRepositoryResponse, Commit, CreateBranchRequest, CreateBranchResponse, CreateTagRequest,
+    CreateTagResponse, DeleteBranchRequest, DeleteBranchResponse, DeleteRepositoryRequest,
+    DeleteRepositoryResponse, DeleteTagRequest, DeleteTagResponse, DiffEntry, DiffLineType,
+    DiffStatus, FileDiff, GetBlobInfoRequest, GetBlobRequest, GetCommitAncestorsRequest,
+    GetCommitLogRequest, GetCommitRequest, GetDiffRequest, GetFileDiffRequest, GetMergeBaseRequest,
+    GetMergeBaseResponse, GetRepositoryInfoRequest, GetRepositorySizeRequest,
+    GetRepositorySizeResponse, GetTreeRequest, GetTreeResponse, GitSignature,
+    InitRepositoryRequest, InitRepositoryResponse, ListRefsRequest, ListRefsResponse,
     MergeChangeRequest, MergeChangeResponse, MergeRequest, MergeResponse, RebaseRequest,
-    RebaseResponse, ReceivePackRequest, ReceivePackResponse, Ref, RefType, RenameRepositoryRequest,
-    RenameRepositoryResponse, RepositoryExistsRequest, RepositoryExistsResponse, RepositoryInfo,
-    RepositoryPath, ResolveRefRequest, ResolveRefResponse, SetDefaultBranchRequest,
-    SetDefaultBranchResponse, TreeEntry, TreeEntryMode, TreeEntryType, UploadPackRequest,
-    UploadPackResponse, git_service_server,
+    RebaseResponse, ReceivePackRequest, ReceivePackResponse, RecordMergeIntentRequest,
+    RecordMergeIntentResponse, Ref, RefType, RenameRepositoryRequest, RenameRepositoryResponse,
+    RepositoryExistsRequest, RepositoryExistsResponse, RepositoryInfo, RepositoryPath,
+    ResolveRefRequest, ResolveRefResponse, SetDefaultBranchRequest, SetDefaultBranchResponse,
+    TreeEntry, TreeEntryMode, TreeEntryType, UploadPackRequest, UploadPackResponse,
+    git_service_server,
 };
 
 pub struct GitServiceImpl {
@@ -257,19 +260,23 @@ async fn git_plumbing(
         .map_err(|e| Status::internal(format!("failed to run git: {e}")))
 }
 
-/// Land a stacked change onto a target branch with arbor's stack semantics: the
-/// change's tree becomes the result (fast-forward when it already builds on the
-/// tip, otherwise a merge commit parented on both). Uses real git plumbing
-/// (`merge-base --is-ancestor`, `commit-tree`, atomic `update-ref`) so it matches
-/// the in-process path exactly. Returns (resulting target tip, mode).
+/// Land a change onto a target branch, by fast-forward only: the target
+/// advances to the change only when its tip is an ancestor of it. A target that
+/// has moved on without the change is refused ("out-of-date") and one sharing
+/// no history with it ("unrelated-histories"); a refusal leaves the target
+/// untouched and returns an empty sha. There is deliberately no merge-commit
+/// path: taking the change's tree over a diverged target would silently drop
+/// work only the target has, and a real three-way merge does not exist yet.
+/// Uses real git plumbing (`merge-base`, atomic `update-ref`). Returns
+/// (resulting target tip, mode).
 async fn merge_change(
     repo_path: &std::path::Path,
     commit_oid: &str,
     target_branch: &str,
-    author_name: &str,
-    author_email: &str,
-    message: &str,
 ) -> Result<(String, String), Status> {
+    if !is_revision_arg(commit_oid) || !is_revision_arg(target_branch) {
+        return Err(Status::invalid_argument("invalid commit or branch"));
+    }
     if !repo_path.exists() {
         return Err(Status::not_found("repository not found"));
     }
@@ -309,52 +316,272 @@ async fn merge_change(
         return Ok((commit_oid.to_string(), "fast-forward".to_string()));
     }
 
-    // Diverged: a merge commit whose tree IS the change's tree, parented on both
-    let tree = git_plumbing(
+    // Diverged: refused, the target is never rewritten
+    let base = git_plumbing(repo_path, &["merge-base", &target_sha, commit_oid]).await?;
+    match base.status.code() {
+        Some(0) => Ok((String::new(), "out-of-date".to_string())),
+        Some(1) => Ok((String::new(), "unrelated-histories".to_string())),
+        _ => Err(Status::not_found("change commit not found")),
+    }
+}
+
+/// Map a storage-layer error to a gRPC status. A missing repository, ref,
+/// object or path is `NOT_FOUND`, so a caller can tell "absent" apart from a
+/// failure; anything else is `INTERNAL`
+fn git_error_status(err: &GitError) -> Status {
+    match err {
+        GitError::RepositoryNotFound { .. }
+        | GitError::RefNotFound { .. }
+        | GitError::ObjectNotFound { .. }
+        | GitError::InvalidRef { .. } => Status::not_found(err.to_string()),
+        GitError::RepositoryExists { .. } => Status::already_exists(err.to_string()),
+        _ => Status::internal(err.to_string()),
+    }
+}
+
+/// Map a branch or tag write error to a gRPC status: a refused name (already
+/// qualified, invalid, or the default branch) is `INVALID_ARGUMENT`, a missing
+/// repository or ref is `NOT_FOUND`, anything else `INTERNAL`
+fn ref_error_status(err: &GitError) -> Status {
+    match err {
+        GitError::InvalidRef { .. } => Status::invalid_argument(err.to_string()),
+        GitError::RepositoryNotFound { .. } | GitError::RefNotFound { .. } => {
+            Status::not_found(err.to_string())
+        }
+        _ => Status::internal(err.to_string()),
+    }
+}
+
+/// Whether a caller-supplied revision can be passed to git as an argument
+/// without being read as an option
+fn is_revision_arg(rev: &str) -> bool {
+    !rev.is_empty() && !rev.starts_with('-')
+}
+
+/// Whether a string is a full (SHA-1 or SHA-256) hex object id
+fn is_full_object_id(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Resolve a revision to the commit it names, or `None` when it names none
+async fn resolve_commit(repo_path: &std::path::Path, rev: &str) -> Result<Option<String>, Status> {
+    if !is_revision_arg(rev) {
+        return Ok(None);
+    }
+    let out = git_plumbing(
         repo_path,
-        &["rev-parse", "--verify", &format!("{commit_oid}^{{tree}}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
     )
     .await?;
-    if !tree.status.success() {
-        return Err(Status::not_found("change commit not found"));
-    }
-    let change_tree = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
 
-    let created = tokio::process::Command::new("git")
-        .arg("--git-dir")
-        .arg(repo_path)
-        .args([
-            "commit-tree",
-            &change_tree,
-            "-p",
-            &target_sha,
-            "-p",
-            commit_oid,
+/// The merge base (best common ancestor) of two revisions, or `None` when
+/// either names no commit or they share no history. Uses `git merge-base`,
+/// matching the in-process path arbor-api runs without this backend
+async fn merge_base(
+    repo_path: &std::path::Path,
+    ref_a: &str,
+    ref_b: &str,
+) -> Result<Option<String>, Status> {
+    if !repo_path.exists() {
+        return Err(Status::not_found("repository not found"));
+    }
+    let (Some(a), Some(b)) = (
+        resolve_commit(repo_path, ref_a).await?,
+        resolve_commit(repo_path, ref_b).await?,
+    ) else {
+        return Ok(None);
+    };
+
+    let out = git_plumbing(repo_path, &["merge-base", &a, &b]).await?;
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )),
+        // Exit 1 with no output: the commits share no history
+        Some(1) => Ok(None),
+        _ => Err(Status::internal("git merge-base failed")),
+    }
+}
+
+/// Record a stacked-change merge intent as `refs/arbor/merge-intent/{change_id}`
+/// pointing at `oid`. Create-only (`update-ref` with an empty old value), so an
+/// existing intent is never moved and no branch or tag is touched. Returns true
+/// when the intent now points at `oid` (newly written, or already there) and
+/// false when it already points at another commit
+async fn record_merge_intent(
+    repo_path: &std::path::Path,
+    change_id: &str,
+    oid: &str,
+) -> Result<bool, Status> {
+    if !repo_path.exists() {
+        return Err(Status::not_found("repository not found"));
+    }
+    if !is_full_object_id(oid) {
+        return Err(Status::invalid_argument("oid must be a full object id"));
+    }
+    if !is_revision_arg(change_id) {
+        return Err(Status::invalid_argument("invalid change id"));
+    }
+    let ref_name = format!("refs/arbor/merge-intent/{change_id}");
+    let valid = git_plumbing(repo_path, &["check-ref-format", &ref_name]).await?;
+    if !valid.status.success() {
+        return Err(Status::invalid_argument("invalid change id"));
+    }
+
+    // Never record an intent for a commit the repository does not have
+    let Some(commit) = resolve_commit(repo_path, oid).await? else {
+        return Err(Status::not_found("commit not found"));
+    };
+
+    let created = git_plumbing(
+        repo_path,
+        &[
+            "update-ref",
             "-m",
-            message,
-        ])
-        .env("GIT_AUTHOR_NAME", author_name)
-        .env("GIT_AUTHOR_EMAIL", author_email)
-        .env("GIT_COMMITTER_NAME", author_name)
-        .env("GIT_COMMITTER_EMAIL", author_email)
-        .output()
-        .await
-        .map_err(|e| Status::internal(format!("failed to run git: {e}")))?;
-    if !created.status.success() {
-        return Err(Status::internal("failed to create the merge commit"));
-    }
-    let merge_sha = String::from_utf8_lossy(&created.stdout).trim().to_string();
-
-    let updated = git_plumbing(
-        repo_path,
-        &["update-ref", &target_ref, &merge_sha, &target_sha],
+            "arbor: record merge intent",
+            &ref_name,
+            &commit,
+            "",
+        ],
     )
     .await?;
-    if !updated.status.success() {
-        return Err(Status::internal("failed to advance the target branch"));
+    if created.status.success() {
+        return Ok(true);
     }
 
-    Ok((merge_sha, "merge-commit".to_string()))
+    // The intent exists already: idempotent only when it is the same commit
+    let existing =
+        git_plumbing(repo_path, &["rev-parse", "--verify", "--quiet", &ref_name]).await?;
+    if existing.status.success() {
+        return Ok(String::from_utf8_lossy(&existing.stdout).trim() == commit);
+    }
+
+    Err(Status::internal("failed to record the merge intent"))
+}
+
+/// How long a clone may run before it is killed and cleaned up
+const CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Options for [`clone_repository`]
+struct CloneOptions<'a> {
+    depth: u32,
+    single_branch: bool,
+    /// Branch to clone (empty = the remote's HEAD)
+    branch: &'a str,
+    /// The `GIT_ALLOW_PROTOCOL` list, which also governs redirects and
+    /// submodule-style indirections git might follow
+    allowed_protocols: &'a str,
+    /// Extra `git -c` settings (the vetted-remote pin and fetch hardening)
+    git_config: &'a [String],
+    /// What to record as `remote.origin.url` afterwards (the URL without
+    /// credentials); `None` keeps git's own
+    stored_url: Option<&'a str>,
+    timeout: std::time::Duration,
+}
+
+/// Remove a clone target this call created, after the clone failed in a way
+/// git could not clean up itself (killed on timeout, or post-clone setup
+/// failed). The target did not exist before the call, so this never touches
+/// another repository
+async fn discard_failed_clone(repo_path: &std::path::Path) {
+    if let Err(e) = tokio::fs::remove_dir_all(repo_path).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        error!(error = %e, "failed to remove a failed clone");
+    }
+}
+
+/// Create a bare repository at `repo_path` by cloning `url`. Refuses an
+/// existing target, so a clone never overwrites a repository. A clone that
+/// runs past `timeout` is killed and its partial directory removed; on any
+/// other git failure git removes the directory it created. Afterwards the
+/// stored remote URL drops credentials and reflogs are enabled, matching
+/// repositories created by `InitRepository`
+async fn clone_repository(
+    repo_path: &std::path::Path,
+    url: &str,
+    options: &CloneOptions<'_>,
+) -> Result<(), Status> {
+    if repo_path.exists() {
+        return Err(Status::already_exists("repository already exists"));
+    }
+
+    let mut cmd = tokio::process::Command::new("git");
+    // An inherited GIT_DIR would make clone write into that repository instead
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_ALLOW_PROTOCOL", options.allowed_protocols)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        // git's stderr may echo the URL and its credentials: never kept
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    // A proxy would resolve the host itself, past the vetted pin
+    for proxy in [
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ] {
+        cmd.env_remove(proxy);
+    }
+    for setting in options.git_config {
+        cmd.arg("-c").arg(setting);
+    }
+    cmd.args(["clone", "--bare", "--quiet"]);
+    if options.depth > 0 {
+        cmd.arg(format!("--depth={}", options.depth));
+    }
+    if options.single_branch {
+        cmd.arg("--single-branch");
+    }
+    if !options.branch.is_empty() {
+        cmd.arg(format!("--branch={}", options.branch));
+    }
+    cmd.arg("--").arg(url).arg(repo_path);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Status::internal(format!("failed to run git: {e}")))?;
+    let Ok(waited) = tokio::time::timeout(options.timeout, child.wait()).await else {
+        let _ = child.kill().await;
+        discard_failed_clone(repo_path).await;
+        error!("git clone timed out");
+        return Err(Status::deadline_exceeded("clone timed out"));
+    };
+    let status = waited.map_err(|e| Status::internal(format!("failed to run git: {e}")))?;
+    if !status.success() {
+        error!(status = %status, "git clone failed");
+        return Err(Status::internal("clone failed"));
+    }
+
+    let mut settings = vec![("core.logAllRefUpdates", "always")];
+    if let Some(stored) = options.stored_url {
+        settings.push(("remote.origin.url", stored));
+    }
+    for (key, value) in settings {
+        let set = git_plumbing(repo_path, &["config", key, value]).await?;
+        if !set.status.success() {
+            discard_failed_clone(repo_path).await;
+            return Err(Status::internal("clone failed"));
+        }
+    }
+
+    Ok(())
 }
 
 type StreamResult<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
@@ -481,6 +708,63 @@ impl git_service_server::GitService for GitServiceImpl {
         }
     }
 
+    #[instrument(skip(self))]
+    async fn get_repository_size(
+        &self,
+        request: Request<GetRepositorySizeRequest>,
+    ) -> Result<Response<GetRepositorySizeResponse>, Status> {
+        let req = request.into_inner();
+        let repo = req
+            .repository
+            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+
+        let size_bytes = self
+            .repo_service
+            .size(&repo.owner, &repo.name)
+            .map_err(|e| git_error_status(&e))?;
+
+        Ok(Response::new(GetRepositorySizeResponse { size_bytes }))
+    }
+
+    // The request carries the remote URL, which may embed credentials, so it is
+    // never recorded on the span
+    #[instrument(skip(self, request))]
+    async fn clone_repository(
+        &self,
+        request: Request<CloneRepositoryRequest>,
+    ) -> Result<Response<CloneRepositoryResponse>, Status> {
+        let req = request.into_inner();
+        let repo = req
+            .repository
+            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+
+        // Only a remote whose host resolves to public addresses, pinned to the
+        // vetted address with redirects and proxies off, so no caller can use
+        // a clone to reach an internal host
+        let remote = crate::git::remote::vet_clone_url(&req.url)
+            .await
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        let repo_path = self.config.repo_path(&repo.owner, &repo.name);
+        clone_repository(
+            &repo_path,
+            &remote.url,
+            &CloneOptions {
+                depth: req.depth,
+                single_branch: req.single_branch,
+                branch: &req.r#ref,
+                allowed_protocols: "http:https",
+                git_config: &remote.git_config,
+                stored_url: Some(&remote.stored_url),
+                timeout: CLONE_TIMEOUT,
+            },
+        )
+        .await?;
+
+        info!(owner = %repo.owner, name = %repo.name, "Repository cloned");
+        Ok(Response::new(CloneRepositoryResponse { cloned: true }))
+    }
+
     // ========================================================================
     // Reference Operations
     // ========================================================================
@@ -576,7 +860,7 @@ impl git_service_server::GitService for GitServiceImpl {
                     is_default: ref_info.is_default,
                 }),
             })),
-            Err(e) => Err(Status::internal(e.to_string())),
+            Err(e) => Err(ref_error_status(&e)),
         }
     }
 
@@ -595,7 +879,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .delete_branch(&repo.owner, &repo.name, &req.name, req.force)
         {
             Ok(deleted) => Ok(Response::new(DeleteBranchResponse { deleted })),
-            Err(e) => Err(Status::internal(e.to_string())),
+            Err(e) => Err(ref_error_status(&e)),
         }
     }
 
@@ -653,7 +937,7 @@ impl git_service_server::GitService for GitServiceImpl {
                     is_default: false,
                 }),
             })),
-            Err(e) => Err(Status::internal(e.to_string())),
+            Err(e) => Err(ref_error_status(&e)),
         }
     }
 
@@ -672,13 +956,48 @@ impl git_service_server::GitService for GitServiceImpl {
             .delete_tag(&repo.owner, &repo.name, &req.name)
         {
             Ok(deleted) => Ok(Response::new(DeleteTagResponse { deleted })),
-            Err(e) => Err(Status::internal(e.to_string())),
+            Err(e) => Err(ref_error_status(&e)),
         }
+    }
+
+    #[instrument(skip(self))]
+    async fn record_merge_intent(
+        &self,
+        request: Request<RecordMergeIntentRequest>,
+    ) -> Result<Response<RecordMergeIntentResponse>, Status> {
+        let req = request.into_inner();
+        let repo = req
+            .repository
+            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+
+        let repo_path = self.config.repo_path(&repo.owner, &repo.name);
+        let recorded = record_merge_intent(&repo_path, &req.change_id, &req.oid).await?;
+
+        Ok(Response::new(RecordMergeIntentResponse { recorded }))
     }
 
     // ========================================================================
     // Commit Operations
     // ========================================================================
+
+    #[instrument(skip(self))]
+    async fn get_merge_base(
+        &self,
+        request: Request<GetMergeBaseRequest>,
+    ) -> Result<Response<GetMergeBaseResponse>, Status> {
+        let req = request.into_inner();
+        let repo = req
+            .repository
+            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+
+        let repo_path = self.config.repo_path(&repo.owner, &repo.name);
+        let base = merge_base(&repo_path, &req.ref_a, &req.ref_b).await?;
+
+        Ok(Response::new(GetMergeBaseResponse {
+            found: base.is_some(),
+            oid: base.unwrap_or_default(),
+        }))
+    }
 
     #[instrument(skip(self))]
     async fn get_commit(
@@ -834,7 +1153,9 @@ impl git_service_server::GitService for GitServiceImpl {
                     entries: proto_entries,
                 }))
             }
-            Err(e) => Err(Status::internal(e.to_string())),
+            // A path missing at this ref is NOT_FOUND, so a caller reading one
+            // side of a diff can tell an absent file from a failed read
+            Err(e) => Err(git_error_status(&e)),
         }
     }
 
@@ -879,7 +1200,7 @@ impl git_service_server::GitService for GitServiceImpl {
 
                 Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
             }
-            Err(e) => Err(Status::not_found(e.to_string())),
+            Err(e) => Err(git_error_status(&e)),
         }
     }
 
@@ -1055,15 +1376,9 @@ impl git_service_server::GitService for GitServiceImpl {
             .ok_or_else(|| Status::invalid_argument("repository required"))?;
 
         let repo_path = self.config.repo_path(&repo.owner, &repo.name);
-        let (sha, mode) = merge_change(
-            &repo_path,
-            &req.commit_oid,
-            &req.target_branch,
-            &req.author_name,
-            &req.author_email,
-            &req.message,
-        )
-        .await?;
+        // Landing is always fast-forward only; fast_forward_only is accepted
+        // for wire compatibility and changes nothing
+        let (sha, mode) = merge_change(&repo_path, &req.commit_oid, &req.target_branch).await?;
 
         Ok(Response::new(MergeChangeResponse { sha, mode }))
     }
@@ -1697,7 +2012,7 @@ mod merge_change_tests {
     }
 
     #[tokio::test]
-    async fn merge_change_covers_all_three_modes() {
+    async fn merge_change_fast_forwards_or_refuses() {
         let storage = tempdir().unwrap();
         let bare = storage.path().join("o").join("r.git");
         git(
@@ -1733,9 +2048,7 @@ mod merge_change_tests {
         );
 
         // fast-forward: main (A) is an ancestor of B
-        let (sha, mode) = merge_change(&bare, &b, "main", "t", "t@t", "m")
-            .await
-            .unwrap();
+        let (sha, mode) = merge_change(&bare, &b, "main").await.unwrap();
         assert_eq!(mode, "fast-forward");
         assert_eq!(sha, b);
         assert_eq!(
@@ -1747,9 +2060,7 @@ mod merge_change_tests {
         );
 
         // already-merged: A is now contained in main (B)
-        let (sha, mode) = merge_change(&bare, &a, "main", "t", "t@t", "m")
-            .await
-            .unwrap();
+        let (sha, mode) = merge_change(&bare, &a, "main").await.unwrap();
         assert_eq!(mode, "already-merged");
         assert_eq!(sha, b);
 
@@ -1769,38 +2080,670 @@ mod merge_change_tests {
             ],
         );
 
-        // merge-commit: main (B) and C diverged -> a merge commit whose tree is C's
-        let (sha, mode) = merge_change(&bare, &c, "main", "t", "t@t", "landing")
+        // diverged: main (B) and C diverged -> refused, main untouched (no
+        // merge commit taking C's tree over B's work)
+        let (sha, mode) = merge_change(&bare, &c, "main").await.unwrap();
+        assert_eq!((sha.as_str(), mode.as_str()), ("", "out-of-date"));
+        let bare_s = bare.to_str().unwrap();
+        assert_eq!(ok(None, &["--git-dir", bare_s, "rev-parse", "main"]), b);
+    }
+
+    #[tokio::test]
+    async fn diverged_or_unrelated_targets_are_refused_untouched() {
+        let storage = tempdir().unwrap();
+        let bare = storage.path().join("o").join("r.git");
+        let bare_s = bare.to_str().unwrap().to_string();
+        ok(None, &["init", "-q", "--bare", "-b", "main", &bare_s]);
+
+        let work = tempdir().unwrap();
+        let w = Some(work.path());
+        ok(w, &["init", "-q", "-b", "main"]);
+        ok(w, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let fork_point = ok(w, &["rev-parse", "HEAD"]);
+        // Work only the target has
+        std::fs::write(work.path().join("target.txt"), "t").unwrap();
+        ok(w, &["add", "."]);
+        ok(w, &["commit", "-q", "-m", "target only"]);
+        let main_tip = ok(w, &["rev-parse", "HEAD"]);
+        ok(w, &["push", "-q", &bare_s, "main:main"]);
+        // A change that branched before it
+        ok(w, &["checkout", "-q", "-b", "change", &fork_point]);
+        std::fs::write(work.path().join("change.txt"), "c").unwrap();
+        ok(w, &["add", "."]);
+        ok(w, &["commit", "-q", "-m", "change"]);
+        let change = ok(w, &["rev-parse", "HEAD"]);
+        ok(w, &["push", "-q", &bare_s, "change:change"]);
+        // A history sharing nothing with main
+        ok(w, &["checkout", "-q", "--orphan", "orphan"]);
+        ok(w, &["commit", "-q", "--allow-empty", "-m", "orphan"]);
+        let orphan = ok(w, &["rev-parse", "HEAD"]);
+        ok(w, &["push", "-q", &bare_s, "orphan:orphan"]);
+
+        let main = || ok(None, &["--git-dir", &bare_s, "rev-parse", "main"]);
+
+        // A diverged target is out of date, not rewritten
+        let (sha, mode) = merge_change(&bare, &change, "main").await.unwrap();
+        assert_eq!((sha.as_str(), mode.as_str()), ("", "out-of-date"));
+        assert_eq!(main(), main_tip);
+
+        // Unrelated histories are refused
+        let (sha, mode) = merge_change(&bare, &orphan, "main").await.unwrap();
+        assert_eq!((sha.as_str(), mode.as_str()), ("", "unrelated-histories"));
+        assert_eq!(main(), main_tip);
+
+        // A fast-forward is still allowed
+        let (sha, mode) = merge_change(&bare, &main_tip, "main").await.unwrap();
+        assert_eq!(mode, "already-merged");
+        assert_eq!(sha, main_tip);
+    }
+}
+
+#[cfg(test)]
+mod routed_operation_tests {
+    use super::*;
+    use crate::proto::git_service_server::GitService as _;
+    use std::path::Path;
+    use std::process::Command as StdCommand;
+    use tempfile::tempdir;
+
+    fn git(cwd: Option<&Path>, args: &[&str]) -> std::process::Output {
+        let mut cmd = StdCommand::new("git");
+        // A git hook (this crate's own pre-commit runs these tests) exports
+        // its repository's GIT_* variables; never let them aim at the wrong repo
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE");
+        if let Some(dir) = cwd {
+            cmd.arg("-C").arg(dir);
+        }
+        cmd.args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap()
+    }
+
+    fn ok(cwd: Option<&Path>, args: &[&str]) -> String {
+        let out = git(cwd, args);
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit(w: &Path, file: &str) -> String {
+        std::fs::write(w.join(file), file).unwrap();
+        ok(Some(w), &["add", "."]);
+        ok(Some(w), &["commit", "-q", "-m", file]);
+        ok(Some(w), &["rev-parse", "HEAD"])
+    }
+
+    /// A bare `o/r.git` under a fresh storage root with history
+    /// `a <- b (main)` and `a <- c (feature)`, plus an unrelated root `x (orphan)`
+    struct Fixture {
+        storage: tempfile::TempDir,
+        a: String,
+        b: String,
+        c: String,
+        x: String,
+    }
+
+    fn fixture() -> Fixture {
+        let storage = tempdir().unwrap();
+        let bare = storage.path().join("o").join("r.git");
+        let bare_s = bare.to_str().unwrap().to_string();
+        ok(None, &["init", "-q", "--bare", "-b", "main", &bare_s]);
+
+        let work = tempdir().unwrap();
+        let dir = work.path();
+        ok(Some(dir), &["init", "-q", "-b", "main"]);
+        let root = commit(dir, "a.txt");
+        let main_tip = commit(dir, "b.txt");
+        ok(Some(dir), &["push", "-q", &bare_s, "main:main"]);
+        ok(Some(dir), &["checkout", "-q", "-b", "feature", &root]);
+        let feature_tip = commit(dir, "c.txt");
+        ok(Some(dir), &["push", "-q", &bare_s, "feature:feature"]);
+        ok(Some(dir), &["checkout", "-q", "--orphan", "orphan"]);
+        let orphan_tip = commit(dir, "x.txt");
+        ok(Some(dir), &["push", "-q", &bare_s, "orphan:orphan"]);
+
+        Fixture {
+            storage,
+            a: root,
+            b: main_tip,
+            c: feature_tip,
+            x: orphan_tip,
+        }
+    }
+
+    fn service(storage: &Path) -> GitServiceImpl {
+        GitServiceImpl::new(StorageConfig {
+            base_path: storage.to_path_buf(),
+            ..Default::default()
+        })
+    }
+
+    fn repo(name: &str) -> Option<RepositoryPath> {
+        Some(RepositoryPath {
+            owner: "o".to_string(),
+            name: name.to_string(),
+        })
+    }
+
+    async fn base_of(svc: &GitServiceImpl, a: &str, b: &str) -> GetMergeBaseResponse {
+        svc.get_merge_base(Request::new(GetMergeBaseRequest {
+            repository: repo("r"),
+            ref_a: a.to_string(),
+            ref_b: b.to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+    }
+
+    #[tokio::test]
+    async fn merge_base_finds_the_common_ancestor_or_reports_none() {
+        let f = fixture();
+        let svc = service(f.storage.path());
+
+        let found = base_of(&svc, "refs/heads/main", "refs/heads/feature").await;
+        assert!(found.found);
+        assert_eq!(found.oid, f.a);
+
+        // An ancestor is its own merge base with a descendant
+        assert_eq!(base_of(&svc, &f.a, &f.b).await.oid, f.a);
+
+        // Unrelated histories, an unknown ref and an option-like ref find nothing
+        for (one, two) in [
+            (f.b.as_str(), f.x.as_str()),
+            ("refs/heads/missing", "main"),
+            ("--all", "main"),
+        ] {
+            let none = base_of(&svc, one, two).await;
+            assert!(!none.found, "{one} vs {two}");
+            assert_eq!(none.oid, "");
+        }
+
+        // A missing repository is NOT_FOUND, not an empty answer
+        let missing = svc
+            .get_merge_base(Request::new(GetMergeBaseRequest {
+                repository: repo("missing"),
+                ref_a: "main".to_string(),
+                ref_b: "main".to_string(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+    }
+
+    async fn record(svc: &GitServiceImpl, change_id: &str, oid: &str) -> Result<bool, Status> {
+        svc.record_merge_intent(Request::new(RecordMergeIntentRequest {
+            repository: repo("r"),
+            change_id: change_id.to_string(),
+            oid: oid.to_string(),
+        }))
+        .await
+        .map(|r| r.into_inner().recorded)
+    }
+
+    #[tokio::test]
+    async fn merge_intent_is_create_only_and_never_touches_branches() {
+        let f = fixture();
+        let svc = service(f.storage.path());
+        let bare = f.storage.path().join("o").join("r.git");
+        let bare_s = bare.to_str().unwrap();
+        let branches_before = ok(None, &["--git-dir", bare_s, "for-each-ref", "refs/heads"]);
+
+        assert!(record(&svc, "chg-1", &f.c).await.unwrap());
+        assert_eq!(
+            ok(
+                None,
+                &[
+                    "--git-dir",
+                    bare_s,
+                    "rev-parse",
+                    "refs/arbor/merge-intent/chg-1"
+                ]
+            ),
+            f.c
+        );
+
+        // Idempotent for the same commit, refused (and unmoved) for another
+        assert!(record(&svc, "chg-1", &f.c).await.unwrap());
+        assert!(!record(&svc, "chg-1", &f.b).await.unwrap());
+        assert_eq!(
+            ok(
+                None,
+                &[
+                    "--git-dir",
+                    bare_s,
+                    "rev-parse",
+                    "refs/arbor/merge-intent/chg-1"
+                ]
+            ),
+            f.c
+        );
+
+        // Bad input is rejected before anything is written
+        let missing_commit = "0".repeat(40);
+        for (change_id, oid, code) in [
+            ("chg-2", "main", tonic::Code::InvalidArgument),
+            ("bad..id", f.c.as_str(), tonic::Code::InvalidArgument),
+            ("-x", f.c.as_str(), tonic::Code::InvalidArgument),
+            ("chg-2", missing_commit.as_str(), tonic::Code::NotFound),
+        ] {
+            assert_eq!(record(&svc, change_id, oid).await.unwrap_err().code(), code);
+        }
+
+        assert_eq!(
+            ok(None, &["--git-dir", bare_s, "for-each-ref", "refs/heads"]),
+            branches_before
+        );
+    }
+
+    #[tokio::test]
+    async fn repository_size_is_measured_on_this_volume() {
+        let f = fixture();
+        let svc = service(f.storage.path());
+
+        let size = svc
+            .get_repository_size(Request::new(GetRepositorySizeRequest {
+                repository: repo("r"),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .size_bytes;
+        assert!(size > 0);
+
+        let missing = svc
+            .get_repository_size(Request::new(GetRepositorySizeRequest {
+                repository: repo("missing"),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+    }
+
+    fn test_clone<'a>(allowed_protocols: &'a str, git_config: &'a [String]) -> CloneOptions<'a> {
+        CloneOptions {
+            depth: 0,
+            single_branch: false,
+            branch: "",
+            allowed_protocols,
+            git_config,
+            stored_url: None,
+            timeout: std::time::Duration::from_secs(30),
+        }
+    }
+
+    #[tokio::test]
+    async fn clone_creates_a_bare_copy_and_never_overwrites() {
+        let f = fixture();
+        let source = f.storage.path().join("o").join("r.git");
+        let url = format!("file://{}", source.display());
+        let target = f.storage.path().join("o").join("copy.git");
+
+        // file:// is only reachable here because the test allows it explicitly
+        clone_repository(&target, &url, &test_clone("file", &[]))
             .await
             .unwrap();
-        assert_eq!(mode, "merge-commit");
+        let target_s = target.to_str().unwrap();
+        assert_eq!(ok(None, &["--git-dir", target_s, "rev-parse", "main"]), f.b);
+        assert_eq!(
+            ok(None, &["--git-dir", target_s, "rev-parse", "feature"]),
+            f.c
+        );
+        // A clone keeps reflogs, so a bad ref update stays recoverable
+        assert_eq!(
+            ok(
+                None,
+                &["--git-dir", target_s, "config", "core.logAllRefUpdates"]
+            ),
+            "always"
+        );
+
+        // The stored remote URL is the credential-free one
+        let stored = f.storage.path().join("o").join("stored.git");
+        clone_repository(
+            &stored,
+            &url,
+            &CloneOptions {
+                stored_url: Some("https://git.example.com/o/r.git"),
+                ..test_clone("file", &[])
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ok(
+                None,
+                &[
+                    "--git-dir",
+                    stored.to_str().unwrap(),
+                    "config",
+                    "remote.origin.url"
+                ]
+            ),
+            "https://git.example.com/o/r.git"
+        );
+
+        // An existing target is refused, untouched
+        let again = clone_repository(&target, &url, &test_clone("file", &[]))
+            .await
+            .unwrap_err();
+        assert_eq!(again.code(), tonic::Code::AlreadyExists);
+        assert_eq!(ok(None, &["--git-dir", target_s, "rev-parse", "main"]), f.b);
+
+        // With the production protocol list a local remote fails and leaves nothing
+        let blocked = f.storage.path().join("o").join("blocked.git");
+        assert!(
+            clone_repository(&blocked, &url, &test_clone("http:https", &[]))
+                .await
+                .is_err()
+        );
+        assert!(!blocked.exists());
+    }
+
+    #[tokio::test]
+    async fn clone_only_accepts_http_remotes() {
+        let storage = tempdir().unwrap();
+        let svc = service(storage.path());
+
+        for url in [
+            "file:///etc",
+            "/var/lib/arbor-git/o/r.git",
+            "ssh://host/r.git",
+            "git@host:r.git",
+            "ext::sh -c touch% /tmp/x",
+            "--upload-pack=touch /tmp/x",
+            "https://host/r.git\nx",
+            "http://127.0.0.1/r.git",
+            "http://169.254.169.254/latest/meta-data",
+            "http://arbor-api.fractal-arbor.svc.cluster.local/r.git",
+            "http://[::1]/r.git",
+        ] {
+            let err = svc
+                .clone_repository(Request::new(CloneRepositoryRequest {
+                    repository: repo("r"),
+                    url: url.to_string(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{url}");
+        }
+        assert!(!storage.path().join("o").exists());
+    }
+
+    /// Accept connections on a local listener, answering each with `reply` and
+    /// counting them
+    fn http_stub(reply: String) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (port, hits)
+    }
+
+    #[tokio::test]
+    async fn a_vetted_clone_never_follows_a_redirect() {
+        use std::sync::atomic::Ordering;
+
+        let storage = tempdir().unwrap();
+        // The redirect target stands in for an internal host the vetted
+        // remote bounces the fetch to
+        let (internal_port, internal_hits) =
+            http_stub("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string());
+        let (remote_port, remote_hits) = http_stub(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{internal_port}/r.git/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\n\r\n"
+        ));
+        let url = format!("http://127.0.0.1:{remote_port}/r.git");
+
+        // Control: plain git follows the initial redirect to the internal host
+        let followed = storage.path().join("o").join("followed.git");
+        let _ = clone_repository(&followed, &url, &test_clone("http:https", &[])).await;
+        assert!(internal_hits.load(Ordering::SeqCst) > 0);
+
+        // With the hardening a vetted clone runs with, the redirect is refused
+        internal_hits.store(0, Ordering::SeqCst);
+        let hardening: Vec<String> = crate::git::remote::FETCH_HARDENING
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let refused = storage.path().join("o").join("refused.git");
+        assert!(
+            clone_repository(&refused, &url, &test_clone("http:https", &hardening))
+                .await
+                .is_err()
+        );
+        assert!(remote_hits.load(Ordering::SeqCst) > 0);
+        assert_eq!(internal_hits.load(Ordering::SeqCst), 0);
+        assert!(!refused.exists());
+    }
+
+    #[tokio::test]
+    async fn git_connects_to_the_pinned_address_even_for_a_trailing_dot_host() {
+        use std::sync::atomic::Ordering;
+
+        let (port, hits) =
+            http_stub("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string());
+        // `.invalid` never resolves, so the stub is only reached through the pin
+        let vetted = crate::git::remote::vet_clone_url_with(
+            &format!("http://Pin-Check.Example.INVALID.:{port}/r.git"),
+            |_, _| std::future::ready(Ok(vec!["93.184.216.34".parse().unwrap()])),
+        )
+        .await
+        .unwrap();
+        // Stand the local stub in for the vetted public address
+        let git_config: Vec<String> = vetted
+            .git_config
+            .iter()
+            .map(|setting| setting.replace("93.184.216.34", "127.0.0.1"))
+            .collect();
+
+        let storage = tempdir().unwrap();
+        let target = storage.path().join("o").join("pinned.git");
+        let _ =
+            clone_repository(&target, &vetted.url, &test_clone("http:https", &git_config)).await;
+        assert!(hits.load(Ordering::SeqCst) > 0, "git bypassed the pin");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_clone_is_killed_and_cleaned_up() {
+        // A remote that accepts the connection and never answers
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            // Hold every connection open without ever writing to it
+            for stream in listener.incoming().flatten() {
+                std::mem::forget(stream);
+            }
+        });
+
+        let storage = tempdir().unwrap();
+        let target = storage.path().join("o").join("stalled.git");
+        let err = clone_repository(
+            &target,
+            &format!("http://127.0.0.1:{port}/r.git"),
+            &CloneOptions {
+                timeout: std::time::Duration::from_secs(1),
+                ..test_clone("http:https", &[])
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_tag_leaves_the_same_named_branch() {
+        let f = fixture();
+        let svc = service(f.storage.path());
+        let bare = f.storage.path().join("o").join("r.git");
         let bare_s = bare.to_str().unwrap();
-        assert_eq!(ok(None, &["--git-dir", bare_s, "rev-parse", "main"]), sha);
-        // its tree is the change's tree, wholesale
+        ok(None, &["--git-dir", bare_s, "branch", "release", &f.a]);
+        ok(None, &["--git-dir", bare_s, "tag", "release", &f.b]);
+
+        let deleted = svc
+            .delete_tag(Request::new(DeleteTagRequest {
+                repository: repo("r"),
+                name: "release".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .deleted;
+        assert!(deleted);
+
+        assert_eq!(ok(None, &["--git-dir", bare_s, "tag", "--list"]), "");
         assert_eq!(
             ok(
                 None,
-                &["--git-dir", bare_s, "rev-parse", &format!("{sha}^{{tree}}")]
+                &["--git-dir", bare_s, "rev-parse", "refs/heads/release"]
             ),
-            ok(
-                None,
-                &["--git-dir", bare_s, "rev-parse", &format!("{c}^{{tree}}")]
-            )
+            f.a
         );
-        // parented on the old target tip then the change
+    }
+
+    #[tokio::test]
+    async fn crafted_ref_names_never_cross_ref_kinds_or_delete_the_default() {
+        let f = fixture();
+        let svc = service(f.storage.path());
+        let bare = f.storage.path().join("o").join("r.git");
+        let bare_s = bare.to_str().unwrap();
+        ok(None, &["--git-dir", bare_s, "tag", "v1", &f.a]);
+        let refs_before = ok(None, &["--git-dir", bare_s, "for-each-ref"]);
+
+        let delete_tag = |name: &str| {
+            svc.delete_tag(Request::new(DeleteTagRequest {
+                repository: repo("r"),
+                name: name.to_string(),
+            }))
+        };
+        // A "tag" named refs/heads/main must not delete the default branch
+        for name in ["refs/heads/main", "refs/heads/feature", "refs/tags/v1"] {
+            assert_eq!(
+                delete_tag(name).await.unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{name}"
+            );
+        }
+
+        let delete_branch = |name: &str, force: bool| {
+            svc.delete_branch(Request::new(DeleteBranchRequest {
+                repository: repo("r"),
+                name: name.to_string(),
+                force,
+            }))
+        };
+        // A "branch" named refs/tags/v1 must not delete the tag, and HEAD's
+        // branch is never deleted, forced or not
+        for (name, force) in [
+            ("refs/tags/v1", false),
+            ("refs/heads/feature", false),
+            ("main", false),
+            ("main", true),
+        ] {
+            assert_eq!(
+                delete_branch(name, force).await.unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{name} force={force}"
+            );
+        }
+
+        for name in ["refs/tags/x", "refs/heads/x", "a..b", "-x"] {
+            let created = svc
+                .create_branch(Request::new(CreateBranchRequest {
+                    repository: repo("r"),
+                    name: name.to_string(),
+                    start_point: f.a.clone(),
+                }))
+                .await;
+            assert_eq!(
+                created.err().unwrap().code(),
+                tonic::Code::InvalidArgument,
+                "{name}"
+            );
+            let tagged = svc
+                .create_tag(Request::new(CreateTagRequest {
+                    repository: repo("r"),
+                    name: name.to_string(),
+                    target: f.a.clone(),
+                    ..Default::default()
+                }))
+                .await;
+            assert_eq!(
+                tagged.err().unwrap().code(),
+                tonic::Code::InvalidArgument,
+                "{name}"
+            );
+        }
+
         assert_eq!(
-            ok(
-                None,
-                &["--git-dir", bare_s, "rev-parse", &format!("{sha}^1")]
-            ),
-            b
+            ok(None, &["--git-dir", bare_s, "for-each-ref"]),
+            refs_before
+        );
+
+        // A plain short name still works and only touches its own kind
+        assert!(delete_tag("v1").await.unwrap().into_inner().deleted);
+        assert!(
+            delete_branch("feature", false)
+                .await
+                .unwrap()
+                .into_inner()
+                .deleted
         );
         assert_eq!(
-            ok(
-                None,
-                &["--git-dir", bare_s, "rev-parse", &format!("{sha}^2")]
-            ),
-            c
+            ok(None, &["--git-dir", bare_s, "rev-parse", "refs/heads/main"]),
+            f.b
         );
+    }
+
+    #[tokio::test]
+    async fn tree_and_blob_reads_report_absence_as_not_found() {
+        let f = fixture();
+        let svc = service(f.storage.path());
+
+        // A directory missing at this ref (e.g. the base side of a file added
+        // under a new directory) is NOT_FOUND rather than INTERNAL
+        let tree = svc
+            .get_tree(Request::new(GetTreeRequest {
+                repository: repo("r"),
+                r#ref: "main".to_string(),
+                path: "no/such/dir".to_string(),
+                recursive: false,
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(tree.code(), tonic::Code::NotFound);
+
+        let blob = svc
+            .get_blob(Request::new(GetBlobRequest {
+                repository: repo("r"),
+                oid: "0".repeat(40),
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(blob.code(), tonic::Code::NotFound);
     }
 }

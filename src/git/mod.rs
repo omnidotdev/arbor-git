@@ -3,6 +3,7 @@ pub mod diff;
 pub mod hook;
 pub mod operations;
 pub mod refs;
+pub mod remote;
 pub mod repository;
 pub mod scope_match;
 pub mod trees;

@@ -27,3 +27,6 @@ debug/
 # OS
 .DS_Store
 Thumbs.db
+
+# JS tooling (changesets)
+/node_modules/

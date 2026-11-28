@@ -1,0 +1,22 @@
+{
+  "name": "@omnidotdev/arbor-git",
+  "version": "0.1.0",
+  "private": true,
+  "description": "High-performance Git backend service for Arbor",
+  "type": "module",
+  "packageManager": "bun@1.4.4",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/omnidotdev/arbor-git.git"
+  },
+  "license": "Apache-2.0",
+  "author": "Omni <team@omni.dev>",
+  "scripts": {
+    "version": "changeset version && bun scripts/syncVersion.ts && cargo update --workspace && git add Cargo.toml Cargo.lock",
+    "release": "changeset publish"
+  },
+  "devDependencies": {
+    "@changesets/changelog-github": "^1.0.0",
+    "@changesets/cli": "^3.0.1"
+  }
+}

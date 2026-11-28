@@ -54,6 +54,9 @@ async-stream = "0.3"
 # Config
 dotenvy = "0.15"
 
+# Clone remote vetting
+url = "2"
+
 [build-dependencies]
 tonic-prost-build = "0.14"
 
