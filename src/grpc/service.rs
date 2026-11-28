@@ -491,18 +491,11 @@ async fn record_merge_intent(
     Err(Status::internal("failed to record the merge intent"))
 }
 
-/// Only http(s) remotes may be cloned: never a local path, `file://`, ssh or a
-/// transport helper (`ext::`), which could read this volume or run commands
-fn is_allowed_clone_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    (lower.starts_with("https://") || lower.starts_with("http://"))
-        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
-}
-
 /// Create a bare repository at `repo_path` by cloning `url`. Refuses an
 /// existing target, so a clone never overwrites a repository. `allowed_protocols`
 /// is the `GIT_ALLOW_PROTOCOL` list, which also governs redirects and
-/// submodule-style indirections git might follow. On failure git removes the
+/// submodule-style indirections git might follow, and `git_config` is extra
+/// `git -c` settings (the vetted-remote pin). On failure git removes the
 /// directory it created, leaving nothing behind
 async fn clone_repository(
     repo_path: &std::path::Path,
@@ -511,6 +504,7 @@ async fn clone_repository(
     single_branch: bool,
     branch: &str,
     allowed_protocols: &str,
+    git_config: &[String],
 ) -> Result<(), Status> {
     if repo_path.exists() {
         return Err(Status::already_exists("repository already exists"));
@@ -522,8 +516,22 @@ async fn clone_repository(
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env("GIT_ALLOW_PROTOCOL", allowed_protocols)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["clone", "--bare", "--quiet"]);
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // A proxy would resolve the host itself, past the vetted pin
+    for proxy in [
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ] {
+        cmd.env_remove(proxy);
+    }
+    for setting in git_config {
+        cmd.arg("-c").arg(setting);
+    }
+    cmd.args(["clone", "--bare", "--quiet"]);
     if depth > 0 {
         cmd.arg(format!("--depth={depth}"));
     }
@@ -702,20 +710,22 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))?;
 
-        if !is_allowed_clone_url(&req.url) {
-            return Err(Status::invalid_argument(
-                "only http(s) remotes can be cloned",
-            ));
-        }
+        // Only a remote whose host resolves to public addresses, pinned to the
+        // vetted address with redirects and proxies off, so no caller can use
+        // a clone to reach an internal host
+        let remote = crate::git::remote::vet_clone_url(&req.url)
+            .await
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
         let repo_path = self.config.repo_path(&repo.owner, &repo.name);
         clone_repository(
             &repo_path,
-            &req.url,
+            &remote.url,
             req.depth,
             req.single_branch,
             &req.r#ref,
             "http:https",
+            &remote.git_config,
         )
         .await?;
 
@@ -2323,7 +2333,7 @@ mod routed_operation_tests {
         let target = f.storage.path().join("o").join("copy.git");
 
         // file:// is only reachable here because the test allows it explicitly
-        clone_repository(&target, &url, 0, false, "", "file")
+        clone_repository(&target, &url, 0, false, "", "file", &[])
             .await
             .unwrap();
         let target_s = target.to_str().unwrap();
@@ -2334,7 +2344,7 @@ mod routed_operation_tests {
         );
 
         // An existing target is refused, untouched
-        let again = clone_repository(&target, &url, 0, false, "", "file")
+        let again = clone_repository(&target, &url, 0, false, "", "file", &[])
             .await
             .unwrap_err();
         assert_eq!(again.code(), tonic::Code::AlreadyExists);
@@ -2343,7 +2353,7 @@ mod routed_operation_tests {
         // With the production protocol list a local remote fails and leaves nothing
         let blocked = f.storage.path().join("o").join("blocked.git");
         assert!(
-            clone_repository(&blocked, &url, 0, false, "", "http:https")
+            clone_repository(&blocked, &url, 0, false, "", "http:https", &[])
                 .await
                 .is_err()
         );
@@ -2363,6 +2373,10 @@ mod routed_operation_tests {
             "ext::sh -c touch% /tmp/x",
             "--upload-pack=touch /tmp/x",
             "https://host/r.git\nx",
+            "http://127.0.0.1/r.git",
+            "http://169.254.169.254/latest/meta-data",
+            "http://arbor-api.fractal-arbor.svc.cluster.local/r.git",
+            "http://[::1]/r.git",
         ] {
             let err = svc
                 .clone_repository(Request::new(CloneRepositoryRequest {
@@ -2375,9 +2389,94 @@ mod routed_operation_tests {
             assert_eq!(err.code(), tonic::Code::InvalidArgument, "{url}");
         }
         assert!(!storage.path().join("o").exists());
+    }
 
-        assert!(is_allowed_clone_url("https://example.com/r.git"));
-        assert!(is_allowed_clone_url("HTTP://example.com/r.git"));
+    /// Accept connections on a local listener, answering each with `reply` and
+    /// counting them
+    fn http_stub(reply: String) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (port, hits)
+    }
+
+    #[tokio::test]
+    async fn a_vetted_clone_never_follows_a_redirect() {
+        use std::sync::atomic::Ordering;
+
+        let storage = tempdir().unwrap();
+        // The redirect target stands in for an internal host the vetted
+        // remote bounces the fetch to
+        let (internal_port, internal_hits) =
+            http_stub("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string());
+        let (remote_port, remote_hits) = http_stub(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{internal_port}/r.git/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\n\r\n"
+        ));
+        let url = format!("http://127.0.0.1:{remote_port}/r.git");
+
+        // Control: plain git follows the initial redirect to the internal host
+        let followed = storage.path().join("o").join("followed.git");
+        let _ = clone_repository(&followed, &url, 0, false, "", "http:https", &[]).await;
+        assert!(internal_hits.load(Ordering::SeqCst) > 0);
+
+        // With the hardening a vetted clone runs with, the redirect is refused
+        internal_hits.store(0, Ordering::SeqCst);
+        let hardening: Vec<String> = crate::git::remote::FETCH_HARDENING
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let refused = storage.path().join("o").join("refused.git");
+        assert!(
+            clone_repository(&refused, &url, 0, false, "", "http:https", &hardening)
+                .await
+                .is_err()
+        );
+        assert!(remote_hits.load(Ordering::SeqCst) > 0);
+        assert_eq!(internal_hits.load(Ordering::SeqCst), 0);
+        assert!(!refused.exists());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_tag_leaves_the_same_named_branch() {
+        let f = fixture();
+        let svc = service(f.storage.path());
+        let bare = f.storage.path().join("o").join("r.git");
+        let bare_s = bare.to_str().unwrap();
+        ok(None, &["--git-dir", bare_s, "branch", "release", &f.a]);
+        ok(None, &["--git-dir", bare_s, "tag", "release", &f.b]);
+
+        let deleted = svc
+            .delete_tag(Request::new(DeleteTagRequest {
+                repository: repo("r"),
+                name: "release".to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .deleted;
+        assert!(deleted);
+
+        assert_eq!(ok(None, &["--git-dir", bare_s, "tag", "--list"]), "");
+        assert_eq!(
+            ok(
+                None,
+                &["--git-dir", bare_s, "rev-parse", "refs/heads/release"]
+            ),
+            f.a
+        );
     }
 
     #[tokio::test]
