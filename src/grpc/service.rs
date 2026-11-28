@@ -260,11 +260,14 @@ async fn git_plumbing(
         .map_err(|e| Status::internal(format!("failed to run git: {e}")))
 }
 
-/// Land a stacked change onto a target branch with arbor's stack semantics: the
-/// change's tree becomes the result (fast-forward when it already builds on the
-/// tip, otherwise a merge commit parented on both). Uses real git plumbing
-/// (`merge-base --is-ancestor`, `commit-tree`, atomic `update-ref`) so it matches
-/// the in-process path exactly. Returns (resulting target tip, mode).
+/// Land a change onto a target branch: a fast-forward when it already builds on
+/// the tip, otherwise (unless `fast_forward_only`) a merge commit parented on
+/// both whose tree is the change's. Histories with no common ancestor are
+/// always refused, and with `fast_forward_only` a diverged target is refused
+/// too; a refusal leaves the target untouched and returns an empty sha with
+/// mode "unrelated-histories" or "out-of-date". Uses real git plumbing
+/// (`merge-base`, `commit-tree`, atomic `update-ref`). Returns (resulting target
+/// tip, mode).
 async fn merge_change(
     repo_path: &std::path::Path,
     commit_oid: &str,
@@ -272,7 +275,11 @@ async fn merge_change(
     author_name: &str,
     author_email: &str,
     message: &str,
+    fast_forward_only: bool,
 ) -> Result<(String, String), Status> {
+    if !is_revision_arg(commit_oid) || !is_revision_arg(target_branch) {
+        return Err(Status::invalid_argument("invalid commit or branch"));
+    }
     if !repo_path.exists() {
         return Err(Status::not_found("repository not found"));
     }
@@ -312,7 +319,19 @@ async fn merge_change(
         return Ok((commit_oid.to_string(), "fast-forward".to_string()));
     }
 
-    // Diverged: a merge commit whose tree IS the change's tree, parented on both
+    // Diverged. Histories that share nothing are never merged: the target's
+    // tree would be replaced wholesale
+    let base = git_plumbing(repo_path, &["merge-base", &target_sha, commit_oid]).await?;
+    match base.status.code() {
+        Some(0) => {}
+        Some(1) => return Ok((String::new(), "unrelated-histories".to_string())),
+        _ => return Err(Status::not_found("change commit not found")),
+    }
+    if fast_forward_only {
+        return Ok((String::new(), "out-of-date".to_string()));
+    }
+
+    // A merge commit whose tree IS the change's tree, parented on both
     let tree = git_plumbing(
         repo_path,
         &["rev-parse", "--verify", &format!("{commit_oid}^{{tree}}")],
@@ -1418,6 +1437,7 @@ impl git_service_server::GitService for GitServiceImpl {
             &req.author_name,
             &req.author_email,
             &req.message,
+            req.fast_forward_only,
         )
         .await?;
 
@@ -2089,7 +2109,7 @@ mod merge_change_tests {
         );
 
         // fast-forward: main (A) is an ancestor of B
-        let (sha, mode) = merge_change(&bare, &b, "main", "t", "t@t", "m")
+        let (sha, mode) = merge_change(&bare, &b, "main", "t", "t@t", "m", false)
             .await
             .unwrap();
         assert_eq!(mode, "fast-forward");
@@ -2103,7 +2123,7 @@ mod merge_change_tests {
         );
 
         // already-merged: A is now contained in main (B)
-        let (sha, mode) = merge_change(&bare, &a, "main", "t", "t@t", "m")
+        let (sha, mode) = merge_change(&bare, &a, "main", "t", "t@t", "m", false)
             .await
             .unwrap();
         assert_eq!(mode, "already-merged");
@@ -2126,7 +2146,7 @@ mod merge_change_tests {
         );
 
         // merge-commit: main (B) and C diverged -> a merge commit whose tree is C's
-        let (sha, mode) = merge_change(&bare, &c, "main", "t", "t@t", "landing")
+        let (sha, mode) = merge_change(&bare, &c, "main", "t", "t@t", "landing", false)
             .await
             .unwrap();
         assert_eq!(mode, "merge-commit");
@@ -2158,6 +2178,64 @@ mod merge_change_tests {
             ),
             c
         );
+    }
+
+    #[tokio::test]
+    async fn diverged_or_unrelated_targets_are_refused_untouched() {
+        let storage = tempdir().unwrap();
+        let bare = storage.path().join("o").join("r.git");
+        let bare_s = bare.to_str().unwrap().to_string();
+        ok(None, &["init", "-q", "--bare", "-b", "main", &bare_s]);
+
+        let work = tempdir().unwrap();
+        let w = Some(work.path());
+        ok(w, &["init", "-q", "-b", "main"]);
+        ok(w, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let fork_point = ok(w, &["rev-parse", "HEAD"]);
+        // Work only the target has
+        std::fs::write(work.path().join("target.txt"), "t").unwrap();
+        ok(w, &["add", "."]);
+        ok(w, &["commit", "-q", "-m", "target only"]);
+        let main_tip = ok(w, &["rev-parse", "HEAD"]);
+        ok(w, &["push", "-q", &bare_s, "main:main"]);
+        // A change that branched before it
+        ok(w, &["checkout", "-q", "-b", "change", &fork_point]);
+        std::fs::write(work.path().join("change.txt"), "c").unwrap();
+        ok(w, &["add", "."]);
+        ok(w, &["commit", "-q", "-m", "change"]);
+        let change = ok(w, &["rev-parse", "HEAD"]);
+        ok(w, &["push", "-q", &bare_s, "change:change"]);
+        // A history sharing nothing with main
+        ok(w, &["checkout", "-q", "--orphan", "orphan"]);
+        ok(w, &["commit", "-q", "--allow-empty", "-m", "orphan"]);
+        let orphan = ok(w, &["rev-parse", "HEAD"]);
+        ok(w, &["push", "-q", &bare_s, "orphan:orphan"]);
+
+        let main = || ok(None, &["--git-dir", &bare_s, "rev-parse", "main"]);
+
+        // Fast-forward only: a diverged target is out of date, not rewritten
+        let (sha, mode) = merge_change(&bare, &change, "main", "t", "t@t", "m", true)
+            .await
+            .unwrap();
+        assert_eq!((sha.as_str(), mode.as_str()), ("", "out-of-date"));
+        assert_eq!(main(), main_tip);
+
+        // Unrelated histories are refused in either mode
+        for fast_forward_only in [true, false] {
+            let (sha, mode) =
+                merge_change(&bare, &orphan, "main", "t", "t@t", "m", fast_forward_only)
+                    .await
+                    .unwrap();
+            assert_eq!((sha.as_str(), mode.as_str()), ("", "unrelated-histories"));
+            assert_eq!(main(), main_tip);
+        }
+
+        // A fast-forward is still allowed
+        let (sha, mode) = merge_change(&bare, &main_tip, "main", "t", "t@t", "m", true)
+            .await
+            .unwrap();
+        assert_eq!(mode, "already-merged");
+        assert_eq!(sha, main_tip);
     }
 }
 
