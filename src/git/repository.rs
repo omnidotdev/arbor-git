@@ -122,6 +122,21 @@ impl RepositoryService {
         Ok(true)
     }
 
+    /// On-disk size of a repository in bytes (every file under its bare
+    /// directory), the figure storage limits are measured against
+    pub fn size(&self, owner: &str, name: &str) -> Result<u64> {
+        let path = self.config.repo_path(owner, name);
+
+        if !path.exists() {
+            return Err(GitError::RepositoryNotFound {
+                owner: owner.to_string(),
+                name: name.to_string(),
+            });
+        }
+
+        calculate_dir_size(&path)
+    }
+
     /// Get repository info
     #[instrument(skip(self))]
     pub fn get_info(&self, owner: &str, name: &str) -> Result<RepositoryInfo> {
@@ -278,6 +293,28 @@ mod tests {
         );
         // Unchanged is a no-op
         assert!(service.relocate("alice", "site", "alice", "site").unwrap());
+    }
+
+    #[test]
+    fn size_counts_every_file_and_refuses_a_missing_repository() {
+        let temp = tempdir().unwrap();
+        let config = StorageConfig {
+            base_path: temp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let service = RepositoryService::new(config);
+        service.init("alice", "site", None).unwrap();
+
+        let before = service.size("alice", "site").unwrap();
+        assert!(before > 0);
+        // A 1 KiB object grows the measured size by exactly its length
+        fs::write(temp.path().join("alice/site.git/objects/blob"), [0u8; 1024]).unwrap();
+        assert_eq!(service.size("alice", "site").unwrap(), before + 1024);
+
+        assert!(matches!(
+            service.size("alice", "missing"),
+            Err(GitError::RepositoryNotFound { .. })
+        ));
     }
 
     #[test]
