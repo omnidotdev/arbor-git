@@ -374,6 +374,19 @@ fn git_error_status(err: &GitError) -> Status {
     }
 }
 
+/// Map a branch or tag write error to a gRPC status: a refused name (already
+/// qualified, invalid, or the default branch) is `INVALID_ARGUMENT`, a missing
+/// repository or ref is `NOT_FOUND`, anything else `INTERNAL`
+fn ref_error_status(err: &GitError) -> Status {
+    match err {
+        GitError::InvalidRef { .. } => Status::invalid_argument(err.to_string()),
+        GitError::RepositoryNotFound { .. } | GitError::RefNotFound { .. } => {
+            Status::not_found(err.to_string())
+        }
+        _ => Status::internal(err.to_string()),
+    }
+}
+
 /// Whether a caller-supplied revision can be passed to git as an argument
 /// without being read as an option
 fn is_revision_arg(rev: &str) -> bool {
@@ -828,7 +841,7 @@ impl git_service_server::GitService for GitServiceImpl {
                     is_default: ref_info.is_default,
                 }),
             })),
-            Err(e) => Err(Status::internal(e.to_string())),
+            Err(e) => Err(ref_error_status(&e)),
         }
     }
 
@@ -847,7 +860,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .delete_branch(&repo.owner, &repo.name, &req.name, req.force)
         {
             Ok(deleted) => Ok(Response::new(DeleteBranchResponse { deleted })),
-            Err(e) => Err(Status::internal(e.to_string())),
+            Err(e) => Err(ref_error_status(&e)),
         }
     }
 
@@ -905,7 +918,7 @@ impl git_service_server::GitService for GitServiceImpl {
                     is_default: false,
                 }),
             })),
-            Err(e) => Err(Status::internal(e.to_string())),
+            Err(e) => Err(ref_error_status(&e)),
         }
     }
 
@@ -924,7 +937,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .delete_tag(&repo.owner, &repo.name, &req.name)
         {
             Ok(deleted) => Ok(Response::new(DeleteTagResponse { deleted })),
-            Err(e) => Err(Status::internal(e.to_string())),
+            Err(e) => Err(ref_error_status(&e)),
         }
     }
 
@@ -2476,6 +2489,100 @@ mod routed_operation_tests {
                 &["--git-dir", bare_s, "rev-parse", "refs/heads/release"]
             ),
             f.a
+        );
+    }
+
+    #[tokio::test]
+    async fn crafted_ref_names_never_cross_ref_kinds_or_delete_the_default() {
+        let f = fixture();
+        let svc = service(f.storage.path());
+        let bare = f.storage.path().join("o").join("r.git");
+        let bare_s = bare.to_str().unwrap();
+        ok(None, &["--git-dir", bare_s, "tag", "v1", &f.a]);
+        let refs_before = ok(None, &["--git-dir", bare_s, "for-each-ref"]);
+
+        let delete_tag = |name: &str| {
+            svc.delete_tag(Request::new(DeleteTagRequest {
+                repository: repo("r"),
+                name: name.to_string(),
+            }))
+        };
+        // A "tag" named refs/heads/main must not delete the default branch
+        for name in ["refs/heads/main", "refs/heads/feature", "refs/tags/v1"] {
+            assert_eq!(
+                delete_tag(name).await.unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{name}"
+            );
+        }
+
+        let delete_branch = |name: &str, force: bool| {
+            svc.delete_branch(Request::new(DeleteBranchRequest {
+                repository: repo("r"),
+                name: name.to_string(),
+                force,
+            }))
+        };
+        // A "branch" named refs/tags/v1 must not delete the tag, and HEAD's
+        // branch is never deleted, forced or not
+        for (name, force) in [
+            ("refs/tags/v1", false),
+            ("refs/heads/feature", false),
+            ("main", false),
+            ("main", true),
+        ] {
+            assert_eq!(
+                delete_branch(name, force).await.unwrap_err().code(),
+                tonic::Code::InvalidArgument,
+                "{name} force={force}"
+            );
+        }
+
+        for name in ["refs/tags/x", "refs/heads/x", "a..b", "-x"] {
+            let created = svc
+                .create_branch(Request::new(CreateBranchRequest {
+                    repository: repo("r"),
+                    name: name.to_string(),
+                    start_point: f.a.clone(),
+                }))
+                .await;
+            assert_eq!(
+                created.err().unwrap().code(),
+                tonic::Code::InvalidArgument,
+                "{name}"
+            );
+            let tagged = svc
+                .create_tag(Request::new(CreateTagRequest {
+                    repository: repo("r"),
+                    name: name.to_string(),
+                    target: f.a.clone(),
+                    ..Default::default()
+                }))
+                .await;
+            assert_eq!(
+                tagged.err().unwrap().code(),
+                tonic::Code::InvalidArgument,
+                "{name}"
+            );
+        }
+
+        assert_eq!(
+            ok(None, &["--git-dir", bare_s, "for-each-ref"]),
+            refs_before
+        );
+
+        // A plain short name still works and only touches its own kind
+        assert!(delete_tag("v1").await.unwrap().into_inner().deleted);
+        assert!(
+            delete_branch("feature", false)
+                .await
+                .unwrap()
+                .into_inner()
+                .deleted
+        );
+        assert_eq!(
+            ok(None, &["--git-dir", bare_s, "rev-parse", "refs/heads/main"]),
+            f.b
         );
     }
 
