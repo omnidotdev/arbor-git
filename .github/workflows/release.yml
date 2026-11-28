@@ -2,8 +2,8 @@ name: Release 🏗️
 
 # Changesets-driven release (golden AGENTS.md "Changesets and changelogs"). A
 # push to master opens or updates the "version packages" PR from pending
-# changesets; its version script bumps package.json, syncs the version into
-# Cargo.toml and refreshes Cargo.lock. Merging it runs `bun release`
+# changesets; its version script (package.json) bumps the version, syncs it
+# into Cargo.toml and refreshes Cargo.lock. Merging it runs `bun release`
 # (changeset publish), which tags the private package (privatePackages.tag in
 # .changeset/config.json) and creates the GitHub Release with its notes.
 # Nothing is published to a registry: the service deploys from master through
@@ -34,7 +34,9 @@ jobs:
       - name: Create release PR or tag release
         uses: changesets/action@v2
         with:
-          version-script: bun run version && cargo update --workspace && git add Cargo.toml Cargo.lock
+          # The action runs this without a shell, so chained steps live in the
+          # package.json version script, not here
+          version-script: bun run version
           publish-script: bun release
           pr-title: "feature(release): version packages"
           commit-message: "ci(changesets): version packages"

@@ -12,7 +12,7 @@
   "license": "Apache-2.0",
   "author": "Omni <team@omni.dev>",
   "scripts": {
-    "version": "changeset version && bun scripts/syncVersion.ts",
+    "version": "changeset version && bun scripts/syncVersion.ts && cargo update --workspace && git add Cargo.toml Cargo.lock",
     "release": "changeset publish"
   },
   "devDependencies": {
