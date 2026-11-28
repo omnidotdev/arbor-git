@@ -30,18 +30,29 @@ pub enum RemoteError {
 /// A remote that passed vetting
 #[derive(Debug, PartialEq, Eq)]
 pub struct VettedRemote {
-    /// The normalized URL to hand git (never the caller's raw string, so git
-    /// and this check always agree on the host)
+    /// The URL to hand git, rebuilt from the normalized host (lowercased, no
+    /// trailing dot) so git looks up exactly the name the pin covers, never
+    /// the caller's raw string
     pub url: String,
+    /// The same URL without credentials, to record as the clone's
+    /// `remote.origin.url` so no secret is left in the repository config
+    pub stored_url: String,
     /// Extra `git -c` settings that pin the vetted address and forbid
     /// redirects and proxies
     pub git_config: Vec<String>,
 }
 
-/// `git -c` settings every vetted fetch runs with: never follow a redirect (its
-/// target was never vetted) and never go through a proxy (which would resolve
-/// the host itself, past the pin)
-pub const FETCH_HARDENING: &[&str] = &["http.followRedirects=false", "http.proxy="];
+/// `git -c` settings every vetted fetch runs with.
+///
+/// Never follow a redirect (its target was never vetted), never go through a
+/// proxy (which would resolve the host itself, past the pin), and give up on a
+/// stalled transfer
+pub const FETCH_HARDENING: &[&str] = &[
+    "http.followRedirects=false",
+    "http.proxy=",
+    "http.lowSpeedLimit=1000",
+    "http.lowSpeedTime=60",
+];
 
 /// Host names that only ever mean something inside the cluster or the node
 const INTERNAL_SUFFIXES: &[&str] = &[
@@ -52,55 +63,90 @@ const INTERNAL_SUFFIXES: &[&str] = &[
     ".cluster.local",
 ];
 
-/// Vet a clone remote, resolving its host. See the module docs
+/// Vet a clone remote, resolving its host through DNS. See the module docs
 pub async fn vet_clone_url(raw: &str) -> Result<VettedRemote, RemoteError> {
+    vet_clone_url_with(raw, |host, port| async move {
+        Ok(tokio::net::lookup_host((host.as_str(), port))
+            .await?
+            .map(|addr| addr.ip())
+            .collect())
+    })
+    .await
+}
+
+/// [`vet_clone_url`] with the host resolver supplied, so the vetting can be
+/// exercised against any answer DNS might give
+pub async fn vet_clone_url_with<F, Fut>(raw: &str, resolve: F) -> Result<VettedRemote, RemoteError>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<IpAddr>>>,
+{
     if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(RemoteError::Invalid);
     }
-    let url = Url::parse(raw).map_err(|_| RemoteError::Invalid)?;
+    let mut url = Url::parse(raw).map_err(|_| RemoteError::Invalid)?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(RemoteError::Scheme);
     }
     let port = url.port_or_known_default().ok_or(RemoteError::Invalid)?;
 
-    let (host, addrs): (String, Vec<IpAddr>) = match url.host() {
-        Some(Host::Ipv4(ip)) => (ip.to_string(), vec![IpAddr::V4(ip)]),
-        Some(Host::Ipv6(ip)) => (format!("[{ip}]"), vec![IpAddr::V6(ip)]),
+    let mut git_config = Vec::new();
+    match url.host() {
+        // An address literal needs no lookup, so there is nothing to pin
+        Some(Host::Ipv4(ip)) => {
+            if !is_public_ip(&IpAddr::V4(ip)) {
+                return Err(RemoteError::NotPublic);
+            }
+        }
+        Some(Host::Ipv6(ip)) => {
+            if !is_public_ip(&IpAddr::V6(ip)) {
+                return Err(RemoteError::NotPublic);
+            }
+        }
         Some(Host::Domain(domain)) => {
             let name = domain.trim_end_matches('.').to_ascii_lowercase();
-            if name == "localhost"
+            if name.is_empty()
+                || name == "localhost"
                 || !name.contains('.')
                 || INTERNAL_SUFFIXES.iter().any(|s| name.ends_with(s))
             {
                 return Err(RemoteError::NotPublic);
             }
-            let addrs: Vec<IpAddr> = tokio::net::lookup_host((name.as_str(), port))
+
+            let addrs = resolve(name.clone(), port)
                 .await
-                .map_err(|_| RemoteError::Unresolvable)?
-                .map(|addr| addr.ip())
-                .collect();
-            (name, addrs)
+                .map_err(|_| RemoteError::Unresolvable)?;
+            let Some(first) = addrs.first() else {
+                return Err(RemoteError::Unresolvable);
+            };
+            // Every address must be public: git or curl may try any of them
+            if !addrs.iter().all(is_public_ip) {
+                return Err(RemoteError::NotPublic);
+            }
+
+            // git must look up exactly the name the pin covers: a trailing
+            // dot or other spelling would miss the pin and resolve afresh
+            url.set_host(Some(&name))
+                .map_err(|_| RemoteError::Invalid)?;
+            let pinned = match first {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            };
+            git_config.push(format!("http.curloptResolve={name}:{port}:{pinned}"));
         }
         None => return Err(RemoteError::Invalid),
-    };
-
-    let Some(first) = addrs.first() else {
-        return Err(RemoteError::Unresolvable);
-    };
-    // Every address must be public: git or curl may try any of them
-    if !addrs.iter().all(is_public_ip) {
-        return Err(RemoteError::NotPublic);
     }
-
-    let pinned = match first {
-        IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => format!("[{ip}]"),
-    };
-    let mut git_config = vec![format!("http.curloptResolve={host}:{port}:{pinned}")];
     git_config.extend(FETCH_HARDENING.iter().map(|s| (*s).to_string()));
+
+    let mut stored = url.clone();
+    stored
+        .set_username("")
+        .and_then(|()| stored.set_password(None))
+        .map_err(|()| RemoteError::Invalid)?;
 
     Ok(VettedRemote {
         url: url.to_string(),
+        stored_url: stored.to_string(),
         git_config,
     })
 }
@@ -252,27 +298,85 @@ mod tests {
         }
     }
 
+    fn hardening() -> Vec<String> {
+        FETCH_HARDENING.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// A resolver answering `addrs` for any name, recording what it was asked
+    fn answer<'a>(
+        addrs: &'static [&'static str],
+        asked: &'a std::sync::Mutex<Vec<(String, u16)>>,
+    ) -> impl FnOnce(String, u16) -> std::future::Ready<std::io::Result<Vec<IpAddr>>> + 'a {
+        move |host, port| {
+            asked.lock().unwrap().push((host, port));
+            std::future::ready(Ok(addrs.iter().map(|a| a.parse().unwrap()).collect()))
+        }
+    }
+
     #[tokio::test]
-    async fn a_public_remote_is_pinned_with_redirects_and_proxies_off() {
+    async fn an_address_literal_needs_no_pin_and_keeps_hardening() {
         let vetted = vet_clone_url("https://93.184.216.34/o/r.git")
             .await
             .unwrap();
         assert_eq!(vetted.url, "https://93.184.216.34/o/r.git");
-        assert_eq!(
-            vetted.git_config,
-            vec![
-                "http.curloptResolve=93.184.216.34:443:93.184.216.34".to_string(),
-                "http.followRedirects=false".to_string(),
-                "http.proxy=".to_string(),
-            ]
-        );
+        assert_eq!(vetted.git_config, hardening());
 
         let v6 = vet_clone_url("http://[2606:4700:4700::1111]:8080/r.git")
             .await
             .unwrap();
+        assert_eq!(v6.git_config, hardening());
+    }
+
+    #[tokio::test]
+    async fn a_domain_is_pinned_and_git_gets_exactly_the_pinned_name() {
+        let asked = std::sync::Mutex::new(Vec::new());
+        // A trailing dot and mixed case must not leave git a different name
+        // to look up than the one pinned
+        let vetted = vet_clone_url_with(
+            "https://Git.Example.COM./o/r.git",
+            answer(&["93.184.216.34"], &asked),
+        )
+        .await
+        .unwrap();
+        assert_eq!(vetted.url, "https://git.example.com/o/r.git");
+        let mut expected =
+            vec!["http.curloptResolve=git.example.com:443:93.184.216.34".to_string()];
+        expected.extend(hardening());
+        assert_eq!(vetted.git_config, expected);
         assert_eq!(
-            v6.git_config[0],
-            "http.curloptResolve=[2606:4700:4700::1111]:8080:[2606:4700:4700::1111]"
+            *asked.lock().unwrap(),
+            vec![("git.example.com".to_string(), 443)]
         );
+    }
+
+    #[tokio::test]
+    async fn a_domain_resolving_to_any_internal_address_is_refused() {
+        for addrs in [
+            &["10.0.0.5"][..],
+            &["93.184.216.34", "127.0.0.1"][..],
+            &["169.254.169.254"][..],
+            &["fd00::1"][..],
+        ] {
+            let asked = std::sync::Mutex::new(Vec::new());
+            assert_eq!(
+                vet_clone_url_with("https://git.example.com/r.git", answer(addrs, &asked)).await,
+                Err(RemoteError::NotPublic),
+                "{addrs:?}"
+            );
+        }
+        let asked = std::sync::Mutex::new(Vec::new());
+        assert_eq!(
+            vet_clone_url_with("https://git.example.com/r.git", answer(&[], &asked)).await,
+            Err(RemoteError::Unresolvable)
+        );
+    }
+
+    #[tokio::test]
+    async fn credentials_are_fetched_with_but_never_stored() {
+        let vetted = vet_clone_url("https://user:secret@93.184.216.34/o/r.git")
+            .await
+            .unwrap();
+        assert_eq!(vetted.url, "https://user:secret@93.184.216.34/o/r.git");
+        assert_eq!(vetted.stored_url, "https://93.184.216.34/o/r.git");
     }
 }

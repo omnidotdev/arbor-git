@@ -504,20 +504,48 @@ async fn record_merge_intent(
     Err(Status::internal("failed to record the merge intent"))
 }
 
+/// How long a clone may run before it is killed and cleaned up
+const CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Options for [`clone_repository`]
+struct CloneOptions<'a> {
+    depth: u32,
+    single_branch: bool,
+    /// Branch to clone (empty = the remote's HEAD)
+    branch: &'a str,
+    /// The `GIT_ALLOW_PROTOCOL` list, which also governs redirects and
+    /// submodule-style indirections git might follow
+    allowed_protocols: &'a str,
+    /// Extra `git -c` settings (the vetted-remote pin and fetch hardening)
+    git_config: &'a [String],
+    /// What to record as `remote.origin.url` afterwards (the URL without
+    /// credentials); `None` keeps git's own
+    stored_url: Option<&'a str>,
+    timeout: std::time::Duration,
+}
+
+/// Remove a clone target this call created, after the clone failed in a way
+/// git could not clean up itself (killed on timeout, or post-clone setup
+/// failed). The target did not exist before the call, so this never touches
+/// another repository
+async fn discard_failed_clone(repo_path: &std::path::Path) {
+    if let Err(e) = tokio::fs::remove_dir_all(repo_path).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        error!(error = %e, "failed to remove a failed clone");
+    }
+}
+
 /// Create a bare repository at `repo_path` by cloning `url`. Refuses an
-/// existing target, so a clone never overwrites a repository. `allowed_protocols`
-/// is the `GIT_ALLOW_PROTOCOL` list, which also governs redirects and
-/// submodule-style indirections git might follow, and `git_config` is extra
-/// `git -c` settings (the vetted-remote pin). On failure git removes the
-/// directory it created, leaving nothing behind
+/// existing target, so a clone never overwrites a repository. A clone that
+/// runs past `timeout` is killed and its partial directory removed; on any
+/// other git failure git removes the directory it created. Afterwards the
+/// stored remote URL drops credentials and reflogs are enabled, matching
+/// repositories created by `InitRepository`
 async fn clone_repository(
     repo_path: &std::path::Path,
     url: &str,
-    depth: u32,
-    single_branch: bool,
-    branch: &str,
-    allowed_protocols: &str,
-    git_config: &[String],
+    options: &CloneOptions<'_>,
 ) -> Result<(), Status> {
     if repo_path.exists() {
         return Err(Status::already_exists("repository already exists"));
@@ -528,8 +556,13 @@ async fn clone_repository(
     cmd.env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
-        .env("GIT_ALLOW_PROTOCOL", allowed_protocols)
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_ALLOW_PROTOCOL", options.allowed_protocols)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        // git's stderr may echo the URL and its credentials: never kept
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
     // A proxy would resolve the host itself, past the vetted pin
     for proxy in [
         "http_proxy",
@@ -541,29 +574,46 @@ async fn clone_repository(
     ] {
         cmd.env_remove(proxy);
     }
-    for setting in git_config {
+    for setting in options.git_config {
         cmd.arg("-c").arg(setting);
     }
     cmd.args(["clone", "--bare", "--quiet"]);
-    if depth > 0 {
-        cmd.arg(format!("--depth={depth}"));
+    if options.depth > 0 {
+        cmd.arg(format!("--depth={}", options.depth));
     }
-    if single_branch {
+    if options.single_branch {
         cmd.arg("--single-branch");
     }
-    if !branch.is_empty() {
-        cmd.arg(format!("--branch={branch}"));
+    if !options.branch.is_empty() {
+        cmd.arg(format!("--branch={}", options.branch));
     }
     cmd.arg("--").arg(url).arg(repo_path);
 
-    let out = cmd
-        .output()
-        .await
+    let mut child = cmd
+        .spawn()
         .map_err(|e| Status::internal(format!("failed to run git: {e}")))?;
-    if !out.status.success() {
-        // The URL (and so git's stderr) may carry credentials: log the exit only
-        error!(status = %out.status, "git clone failed");
+    let Ok(waited) = tokio::time::timeout(options.timeout, child.wait()).await else {
+        let _ = child.kill().await;
+        discard_failed_clone(repo_path).await;
+        error!("git clone timed out");
+        return Err(Status::deadline_exceeded("clone timed out"));
+    };
+    let status = waited.map_err(|e| Status::internal(format!("failed to run git: {e}")))?;
+    if !status.success() {
+        error!(status = %status, "git clone failed");
         return Err(Status::internal("clone failed"));
+    }
+
+    let mut settings = vec![("core.logAllRefUpdates", "always")];
+    if let Some(stored) = options.stored_url {
+        settings.push(("remote.origin.url", stored));
+    }
+    for (key, value) in settings {
+        let set = git_plumbing(repo_path, &["config", key, value]).await?;
+        if !set.status.success() {
+            discard_failed_clone(repo_path).await;
+            return Err(Status::internal("clone failed"));
+        }
     }
 
     Ok(())
@@ -734,11 +784,15 @@ impl git_service_server::GitService for GitServiceImpl {
         clone_repository(
             &repo_path,
             &remote.url,
-            req.depth,
-            req.single_branch,
-            &req.r#ref,
-            "http:https",
-            &remote.git_config,
+            &CloneOptions {
+                depth: req.depth,
+                single_branch: req.single_branch,
+                branch: &req.r#ref,
+                allowed_protocols: "http:https",
+                git_config: &remote.git_config,
+                stored_url: Some(&remote.stored_url),
+                timeout: CLONE_TIMEOUT,
+            },
         )
         .await?;
 
@@ -2338,6 +2392,18 @@ mod routed_operation_tests {
         assert_eq!(missing.code(), tonic::Code::NotFound);
     }
 
+    fn test_clone<'a>(allowed_protocols: &'a str, git_config: &'a [String]) -> CloneOptions<'a> {
+        CloneOptions {
+            depth: 0,
+            single_branch: false,
+            branch: "",
+            allowed_protocols,
+            git_config,
+            stored_url: None,
+            timeout: std::time::Duration::from_secs(30),
+        }
+    }
+
     #[tokio::test]
     async fn clone_creates_a_bare_copy_and_never_overwrites() {
         let f = fixture();
@@ -2346,7 +2412,7 @@ mod routed_operation_tests {
         let target = f.storage.path().join("o").join("copy.git");
 
         // file:// is only reachable here because the test allows it explicitly
-        clone_repository(&target, &url, 0, false, "", "file", &[])
+        clone_repository(&target, &url, &test_clone("file", &[]))
             .await
             .unwrap();
         let target_s = target.to_str().unwrap();
@@ -2355,9 +2421,42 @@ mod routed_operation_tests {
             ok(None, &["--git-dir", target_s, "rev-parse", "feature"]),
             f.c
         );
+        // A clone keeps reflogs, so a bad ref update stays recoverable
+        assert_eq!(
+            ok(
+                None,
+                &["--git-dir", target_s, "config", "core.logAllRefUpdates"]
+            ),
+            "always"
+        );
+
+        // The stored remote URL is the credential-free one
+        let stored = f.storage.path().join("o").join("stored.git");
+        clone_repository(
+            &stored,
+            &url,
+            &CloneOptions {
+                stored_url: Some("https://git.example.com/o/r.git"),
+                ..test_clone("file", &[])
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ok(
+                None,
+                &[
+                    "--git-dir",
+                    stored.to_str().unwrap(),
+                    "config",
+                    "remote.origin.url"
+                ]
+            ),
+            "https://git.example.com/o/r.git"
+        );
 
         // An existing target is refused, untouched
-        let again = clone_repository(&target, &url, 0, false, "", "file", &[])
+        let again = clone_repository(&target, &url, &test_clone("file", &[]))
             .await
             .unwrap_err();
         assert_eq!(again.code(), tonic::Code::AlreadyExists);
@@ -2366,7 +2465,7 @@ mod routed_operation_tests {
         // With the production protocol list a local remote fails and leaves nothing
         let blocked = f.storage.path().join("o").join("blocked.git");
         assert!(
-            clone_repository(&blocked, &url, 0, false, "", "http:https", &[])
+            clone_repository(&blocked, &url, &test_clone("http:https", &[]))
                 .await
                 .is_err()
         );
@@ -2442,7 +2541,7 @@ mod routed_operation_tests {
 
         // Control: plain git follows the initial redirect to the internal host
         let followed = storage.path().join("o").join("followed.git");
-        let _ = clone_repository(&followed, &url, 0, false, "", "http:https", &[]).await;
+        let _ = clone_repository(&followed, &url, &test_clone("http:https", &[])).await;
         assert!(internal_hits.load(Ordering::SeqCst) > 0);
 
         // With the hardening a vetted clone runs with, the redirect is refused
@@ -2453,13 +2552,68 @@ mod routed_operation_tests {
             .collect();
         let refused = storage.path().join("o").join("refused.git");
         assert!(
-            clone_repository(&refused, &url, 0, false, "", "http:https", &hardening)
+            clone_repository(&refused, &url, &test_clone("http:https", &hardening))
                 .await
                 .is_err()
         );
         assert!(remote_hits.load(Ordering::SeqCst) > 0);
         assert_eq!(internal_hits.load(Ordering::SeqCst), 0);
         assert!(!refused.exists());
+    }
+
+    #[tokio::test]
+    async fn git_connects_to_the_pinned_address_even_for_a_trailing_dot_host() {
+        use std::sync::atomic::Ordering;
+
+        let (port, hits) =
+            http_stub("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string());
+        // `.invalid` never resolves, so the stub is only reached through the pin
+        let vetted = crate::git::remote::vet_clone_url_with(
+            &format!("http://Pin-Check.Example.INVALID.:{port}/r.git"),
+            |_, _| std::future::ready(Ok(vec!["93.184.216.34".parse().unwrap()])),
+        )
+        .await
+        .unwrap();
+        // Stand the local stub in for the vetted public address
+        let git_config: Vec<String> = vetted
+            .git_config
+            .iter()
+            .map(|setting| setting.replace("93.184.216.34", "127.0.0.1"))
+            .collect();
+
+        let storage = tempdir().unwrap();
+        let target = storage.path().join("o").join("pinned.git");
+        let _ =
+            clone_repository(&target, &vetted.url, &test_clone("http:https", &git_config)).await;
+        assert!(hits.load(Ordering::SeqCst) > 0, "git bypassed the pin");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_clone_is_killed_and_cleaned_up() {
+        // A remote that accepts the connection and never answers
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            // Hold every connection open without ever writing to it
+            for stream in listener.incoming().flatten() {
+                std::mem::forget(stream);
+            }
+        });
+
+        let storage = tempdir().unwrap();
+        let target = storage.path().join("o").join("stalled.git");
+        let err = clone_repository(
+            &target,
+            &format!("http://127.0.0.1:{port}/r.git"),
+            &CloneOptions {
+                timeout: std::time::Duration::from_secs(1),
+                ..test_clone("http:https", &[])
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+        assert!(!target.exists());
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ arbor-git performs **no authentication or authorization of its own**. It fully t
 
 - Read operations (commits, refs, trees, diffs) are unauthenticated and unfiltered; any caller that can reach the gRPC port can read any repository on disk
 - The only access control enforced here is push confinement, and even that is driven entirely by the scope-match patterns arbor-api passes in per request
-- `CloneRepository` fetches the remote URL it is given, so it vets that URL itself: http and https only (never a local path, `file://`, ssh or a transport helper), and only when every address the host resolves to is publicly routable (no loopback, private, link-local, shared/CGNAT, cluster or reserved address). git is pinned to the vetted address and runs with redirects and proxies off, so the fetch cannot be re-resolved or bounced to an internal host
+- `CloneRepository` fetches the remote URL it is given, so it vets that URL itself: http and https only (never a local path, `file://`, ssh or a transport helper), and only when every address the host resolves to is publicly routable (no loopback, private, link-local, shared/CGNAT, cluster or reserved address). git is pinned to the vetted address (for the normalized host name it is handed) and runs with redirects and proxies off, so the fetch cannot be re-resolved or bounced to an internal host. A clone is killed after 10 minutes, and the stored `remote.origin.url` never keeps credentials
 
 Because of this, arbor-git **must be network-isolated so that only arbor-api can reach it** (private cluster network, no ingress). It is **not to be exposed publicly** under any circumstances. Authentication, per-user authorization, and rate limiting all live in arbor-api, which is the sole trusted client.
 
