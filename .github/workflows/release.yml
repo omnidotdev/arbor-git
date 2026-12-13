@@ -20,25 +20,8 @@ permissions:
 
 jobs:
   release:
-    name: Handle release 🦋
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: oven-sh/setup-bun@v2
-        with:
-          # follow the packageManager pin so the toolchain does not drift
-          bun-version-file: package.json
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Create release PR or tag release
-        uses: changesets/action@v2
-        with:
-          # The action runs this without a shell, so chained steps live in the
-          # package.json version script, not here
-          version-script: bun run version
-          publish-script: bun release
-          pr-title: "feature(release): version packages"
-          commit-message: "ci(changesets): version packages"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    uses: omnidotdev/.github/.github/workflows/release.yml@master
+    secrets: inherit
+    with:
+      rust-toolchain: stable
+      version-script: bun run version
