@@ -7,6 +7,7 @@ pub mod remote;
 pub mod repository;
 pub mod scope_match;
 pub mod trees;
+pub mod write;
 
 pub use commits::CommitService;
 pub use diff::DiffService;
@@ -37,6 +38,12 @@ pub enum GitError {
 
     #[error("Repository already exists: {owner}/{name}")]
     RepositoryExists { owner: String, name: String },
+
+    #[error("Invalid argument: {0}")]
+    InvalidArgument(String),
+
+    #[error("Reference is locked: {reference}")]
+    RefLocked { reference: String },
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),

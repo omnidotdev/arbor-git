@@ -46,6 +46,13 @@ impl ServerConfig {
     }
 }
 
+/// The gRPC git service over `storage`, at tonic's default 4 MiB request
+/// limit, which every `CommitFiles` request fits (see
+/// [`crate::git::write::MAX_COMMIT_TOTAL_BYTES`])
+pub fn git_service(storage: StorageConfig) -> GitServiceServer<GitServiceImpl> {
+    GitServiceServer::new(GitServiceImpl::new(storage))
+}
+
 /// State shared with HTTP handlers
 #[derive(Clone)]
 struct AppState {
@@ -57,9 +64,8 @@ pub async fn run(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>>
     let storage = config.storage.clone();
 
     // Create gRPC service
-    let git_service = GitServiceImpl::new(storage.clone());
     let grpc_server = TonicServer::builder()
-        .add_service(GitServiceServer::new(git_service))
+        .add_service(git_service(storage.clone()))
         .serve(config.grpc_addr);
 
     // Create HTTP server. It only serves health and readiness probes; pack
