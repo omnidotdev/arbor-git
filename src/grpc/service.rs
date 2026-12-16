@@ -8,31 +8,36 @@ use tracing::{error, info, instrument};
 
 use crate::git::{
     GitError, StorageConfig,
-    commits::CommitService,
+    commits::{CommitService, GitActor},
     diff::DiffService,
+    open_repo_by_name,
     operations::OperationsService,
     refs::{RefService, RefType as InternalRefType},
     repository::RepositoryService,
     trees::TreeService,
+    write::{
+        CommitFilesInput, FileChange, FileEdit, MAX_COMMIT_FILE_BYTES, MAX_COMMIT_FILES,
+        MAX_COMMIT_PATH_BYTES, commit_files,
+    },
 };
 use crate::proto::{
     AdvertiseRefsRequest, AdvertiseRefsResponse, BlobChunk, BlobInfo, CheckObjectsExistRequest,
     CheckObjectsExistResponse, CherryPickRequest, CherryPickResponse, CloneRepositoryRequest,
-    CloneRepositoryResponse, Commit, CreateBranchRequest, CreateBranchResponse, CreateTagRequest,
-    CreateTagResponse, DeleteBranchRequest, DeleteBranchResponse, DeleteRepositoryRequest,
-    DeleteRepositoryResponse, DeleteTagRequest, DeleteTagResponse, DiffEntry, DiffLineType,
-    DiffStatus, FileDiff, GetBlobInfoRequest, GetBlobRequest, GetCommitAncestorsRequest,
-    GetCommitLogRequest, GetCommitRequest, GetDiffRequest, GetFileDiffRequest, GetMergeBaseRequest,
-    GetMergeBaseResponse, GetRepositoryInfoRequest, GetRepositorySizeRequest,
-    GetRepositorySizeResponse, GetTreeRequest, GetTreeResponse, GitSignature,
-    InitRepositoryRequest, InitRepositoryResponse, ListRefsRequest, ListRefsResponse,
-    MergeChangeRequest, MergeChangeResponse, MergeRequest, MergeResponse, RebaseRequest,
-    RebaseResponse, ReceivePackRequest, ReceivePackResponse, RecordMergeIntentRequest,
-    RecordMergeIntentResponse, Ref, RefType, RenameRepositoryRequest, RenameRepositoryResponse,
-    RepositoryExistsRequest, RepositoryExistsResponse, RepositoryInfo, RepositoryPath,
-    ResolveRefRequest, ResolveRefResponse, SetDefaultBranchRequest, SetDefaultBranchResponse,
-    TreeEntry, TreeEntryMode, TreeEntryType, UploadPackRequest, UploadPackResponse,
-    git_service_server,
+    CloneRepositoryResponse, Commit, CommitFilesRequest, CommitFilesResponse, CreateBranchRequest,
+    CreateBranchResponse, CreateTagRequest, CreateTagResponse, DeleteBranchRequest,
+    DeleteBranchResponse, DeleteRepositoryRequest, DeleteRepositoryResponse, DeleteTagRequest,
+    DeleteTagResponse, DiffEntry, DiffLineType, DiffStatus, FileDiff, GetBlobInfoRequest,
+    GetBlobRequest, GetCommitAncestorsRequest, GetCommitLogRequest, GetCommitRequest,
+    GetDiffRequest, GetFileDiffRequest, GetMergeBaseRequest, GetMergeBaseResponse,
+    GetRepositoryInfoRequest, GetRepositorySizeRequest, GetRepositorySizeResponse, GetTreeRequest,
+    GetTreeResponse, GitSignature, InitRepositoryRequest, InitRepositoryResponse, ListRefsRequest,
+    ListRefsResponse, MergeChangeRequest, MergeChangeResponse, MergeRequest, MergeResponse,
+    RebaseRequest, RebaseResponse, ReceivePackRequest, ReceivePackResponse,
+    RecordMergeIntentRequest, RecordMergeIntentResponse, Ref, RefType, RenameRepositoryRequest,
+    RenameRepositoryResponse, RepositoryExistsRequest, RepositoryExistsResponse, RepositoryInfo,
+    RepositoryPath, ResolveRefRequest, ResolveRefResponse, SetDefaultBranchRequest,
+    SetDefaultBranchResponse, TreeEntry, TreeEntryMode, TreeEntryType, UploadPackRequest,
+    UploadPackResponse, commit_file_change, git_service_server,
 };
 
 pub struct GitServiceImpl {
@@ -351,6 +356,33 @@ fn ref_error_status(err: &GitError) -> Status {
         _ => Status::internal(err.to_string()),
     }
 }
+
+/// Map a `CommitFiles` error to a gRPC status: a malformed request or a change
+/// the parent tree cannot take is `INVALID_ARGUMENT`, a missing repository or
+/// parent commit `NOT_FOUND`, a branch locked by another writer `ABORTED`, and
+/// anything else `INTERNAL`
+fn commit_files_error_status(err: &GitError) -> Status {
+    match err {
+        GitError::InvalidArgument(_) | GitError::InvalidRef { .. } => {
+            Status::invalid_argument(err.to_string())
+        }
+        GitError::RepositoryNotFound { .. } | GitError::ObjectNotFound { .. } => {
+            Status::not_found(err.to_string())
+        }
+        GitError::RefLocked { .. } => Status::aborted(err.to_string()),
+        _ => Status::internal(err.to_string()),
+    }
+}
+
+/// Largest gRPC request the service decodes, in bytes.
+///
+/// tonic's 4 MiB default cannot carry a full `CommitFiles` request, so this is
+/// sized to the largest one the caps allow (every file at its content and path
+/// limits) plus 1 MiB for the message, the other fields and protobuf framing.
+/// It applies to every RPC on the service; pack transport streams small chunks
+/// and is unaffected.
+pub const MAX_DECODING_MESSAGE_BYTES: usize =
+    MAX_COMMIT_FILES * (MAX_COMMIT_FILE_BYTES + MAX_COMMIT_PATH_BYTES) + 1_048_576;
 
 /// Whether a caller-supplied revision can be passed to git as an argument
 /// without being read as an option
@@ -974,6 +1006,72 @@ impl git_service_server::GitService for GitServiceImpl {
         let recorded = record_merge_intent(&repo_path, &req.change_id, &req.oid).await?;
 
         Ok(Response::new(RecordMergeIntentResponse { recorded }))
+    }
+
+    #[instrument(skip_all)]
+    async fn commit_files(
+        &self,
+        request: Request<CommitFilesRequest>,
+    ) -> Result<Response<CommitFilesResponse>, Status> {
+        let req = request.into_inner();
+        let repo = req
+            .repository
+            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+        let author = req
+            .author
+            .ok_or_else(|| Status::invalid_argument("author required"))?;
+
+        let files = req
+            .files
+            .into_iter()
+            .map(|file| {
+                let change = match file.change {
+                    Some(commit_file_change::Change::Content(content)) => {
+                        FileChange::Write(content)
+                    }
+                    Some(commit_file_change::Change::Delete(true)) => FileChange::Delete,
+                    Some(commit_file_change::Change::Delete(false)) | None => {
+                        return Err(Status::invalid_argument(format!(
+                            "{} needs content or delete",
+                            file.path
+                        )));
+                    }
+                };
+                Ok(FileEdit {
+                    path: file.path,
+                    change,
+                })
+            })
+            .collect::<Result<Vec<_>, Status>>()?;
+
+        let input = CommitFilesInput {
+            branch: req.branch,
+            parent_oid: req.parent_oid,
+            expected_ref_oid: req.expected_ref_oid,
+            message: req.message,
+            author: GitActor {
+                name: author.name,
+                email: author.email,
+                timestamp: author.timestamp,
+                offset_minutes: author.offset_minutes,
+            },
+            files,
+        };
+
+        // Up to 100 MiB of blobs: keep the write off the async workers
+        let config = self.config.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let repo = open_repo_by_name(&config, &repo.owner, &repo.name)?;
+            commit_files(&repo, &input)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("commit task failed: {e}")))?
+        .map_err(|e| commit_files_error_status(&e))?;
+
+        Ok(Response::new(CommitFilesResponse {
+            commit_oid: outcome.commit_oid().to_string(),
+            status: outcome.status().to_string(),
+        }))
     }
 
     // ========================================================================

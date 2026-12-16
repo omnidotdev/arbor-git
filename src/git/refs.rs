@@ -312,7 +312,7 @@ pub struct GitSignature {
 /// with `refs/`), `HEAD`, one that reads as an option, and any result that is
 /// not a valid ref name, so a crafted name such as `refs/heads/master` passed
 /// as a tag can never address a ref of another kind
-fn qualified_ref_name(prefix: &str, short_name: &str) -> Result<String> {
+pub(crate) fn qualified_ref_name(prefix: &str, short_name: &str) -> Result<String> {
     let invalid = || GitError::InvalidRef {
         reference: short_name.to_string(),
     };

@@ -25,6 +25,7 @@ service GitService {
   rpc CreateTag(CreateTagRequest) returns (CreateTagResponse);
   rpc DeleteTag(DeleteTagRequest) returns (DeleteTagResponse);
   rpc RecordMergeIntent(RecordMergeIntentRequest) returns (RecordMergeIntentResponse);
+  rpc CommitFiles(CommitFilesRequest) returns (CommitFilesResponse);
 
   // Commits
   rpc GetCommit(GetCommitRequest) returns (Commit);
@@ -240,6 +241,34 @@ message RecordMergeIntentResponse {
   // True when the intent now points at oid (newly written, or already there);
   // false when an intent for change_id already points at another commit
   bool recorded = 1;
+}
+
+// One file change in a CommitFiles request
+message CommitFileChange {
+  string path = 1;      // repo-relative POSIX path, already normalized
+  oneof change {
+    bytes content = 2;  // the file's full new content
+    bool delete = 3;    // remove the file (must be true when set)
+  }
+}
+
+// Write one commit of file changes onto a branch, with a compare-and-swap on the ref
+message CommitFilesRequest {
+  RepositoryPath repository = 1;
+  string branch = 2;                     // short branch name (no refs/heads/)
+  string parent_oid = 3;                 // commit the new tree is built on
+  optional string expected_ref_oid = 4;  // unset: create the branch (refused if it exists); set: the branch must point here
+  string message = 5;
+  GitSignature author = 6;               // also used as committer
+  repeated CommitFileChange files = 7;
+}
+
+message CommitFilesResponse {
+  string commit_oid = 1;  // the new commit (empty when refused or unchanged)
+  // "committed", or a refusal that wrote no ref: "ref-moved" (branch is not at
+  // expected_ref_oid, or vanished), "ref-exists" (create requested but the
+  // branch exists), "unchanged" (the changes leave the parent's tree as is)
+  string status = 2;
 }
 
 // ============================================================================

@@ -5,7 +5,7 @@ use tonic::transport::Server as TonicServer;
 use tracing::{error, info};
 
 use crate::git::StorageConfig;
-use crate::grpc::GitServiceImpl;
+use crate::grpc::{GitServiceImpl, MAX_DECODING_MESSAGE_BYTES};
 use crate::proto::git_service_server::GitServiceServer;
 
 /// Server configuration
@@ -46,6 +46,13 @@ impl ServerConfig {
     }
 }
 
+/// The gRPC git service over `storage`, with the request size limit a full
+/// `CommitFiles` request needs (see [`MAX_DECODING_MESSAGE_BYTES`])
+pub fn git_service(storage: StorageConfig) -> GitServiceServer<GitServiceImpl> {
+    GitServiceServer::new(GitServiceImpl::new(storage))
+        .max_decoding_message_size(MAX_DECODING_MESSAGE_BYTES)
+}
+
 /// State shared with HTTP handlers
 #[derive(Clone)]
 struct AppState {
@@ -57,9 +64,8 @@ pub async fn run(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>>
     let storage = config.storage.clone();
 
     // Create gRPC service
-    let git_service = GitServiceImpl::new(storage.clone());
     let grpc_server = TonicServer::builder()
-        .add_service(GitServiceServer::new(git_service))
+        .add_service(git_service(storage.clone()))
         .serve(config.grpc_addr);
 
     // Create HTTP server. It only serves health and readiness probes; pack
