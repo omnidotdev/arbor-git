@@ -1,7 +1,10 @@
 use std::pin::Pin;
 
 use futures::{Stream, StreamExt};
-use tokio::sync::mpsc;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, instrument};
@@ -15,10 +18,7 @@ use crate::git::{
     refs::{RefService, RefType as InternalRefType},
     repository::RepositoryService,
     trees::TreeService,
-    write::{
-        CommitFilesInput, FileChange, FileEdit, MAX_COMMIT_FILE_BYTES, MAX_COMMIT_FILES,
-        MAX_COMMIT_PATH_BYTES, commit_files,
-    },
+    write::{CommitFilesInput, FileChange, FileEdit, commit_files},
 };
 use crate::proto::{
     AdvertiseRefsRequest, AdvertiseRefsResponse, BlobChunk, BlobInfo, CheckObjectsExistRequest,
@@ -41,6 +41,10 @@ use crate::proto::{
 };
 
 pub struct GitServiceImpl {
+    /// Free `CommitFiles` slots (see [`MAX_CONCURRENT_COMMITS`])
+    commit_slots: Arc<Semaphore>,
+    /// One lock per repository, so commits to a repository run one at a time
+    commit_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     repo_service: RepositoryService,
     ref_service: RefService,
     commit_service: CommitService,
@@ -52,7 +56,14 @@ pub struct GitServiceImpl {
 
 impl GitServiceImpl {
     pub fn new(config: StorageConfig) -> Self {
+        Self::with_commit_limit(config, MAX_CONCURRENT_COMMITS)
+    }
+
+    /// The service with `commit_slots` concurrent `CommitFiles` calls
+    pub fn with_commit_limit(config: StorageConfig, commit_slots: usize) -> Self {
         Self {
+            commit_slots: Arc::new(Semaphore::new(commit_slots)),
+            commit_locks: Arc::default(),
             repo_service: RepositoryService::new(config.clone()),
             ref_service: RefService::new(config.clone()),
             commit_service: CommitService::new(config.clone()),
@@ -374,15 +385,10 @@ fn commit_files_error_status(err: &GitError) -> Status {
     }
 }
 
-/// Largest gRPC request the service decodes, in bytes.
-///
-/// tonic's 4 MiB default cannot carry a full `CommitFiles` request, so this is
-/// sized to the largest one the caps allow (every file at its content and path
-/// limits) plus 1 MiB for the message, the other fields and protobuf framing.
-/// It applies to every RPC on the service; pack transport streams small chunks
-/// and is unaffected.
-pub const MAX_DECODING_MESSAGE_BYTES: usize =
-    MAX_COMMIT_FILES * (MAX_COMMIT_FILE_BYTES + MAX_COMMIT_PATH_BYTES) + 1_048_576;
+/// Most `CommitFiles` calls the service runs at once; past it a call is
+/// refused with `RESOURCE_EXHAUSTED` rather than queued, so a burst cannot pile
+/// staged commits up in memory
+pub const MAX_CONCURRENT_COMMITS: usize = 8;
 
 /// Whether a caller-supplied revision can be passed to git as an argument
 /// without being read as an option
@@ -1058,7 +1064,24 @@ impl git_service_server::GitService for GitServiceImpl {
             files,
         };
 
-        // Up to 100 MiB of blobs: keep the write off the async workers
+        // A bounded number of commits at once, and one at a time per repository
+        let _slot =
+            self.commit_slots.clone().try_acquire_owned().map_err(|_| {
+                Status::resource_exhausted("too many commits in progress, try again")
+            })?;
+        let repo_lock = {
+            let mut locks = self
+                .commit_locks
+                .lock()
+                .map_err(|_| Status::internal("commit lock poisoned"))?;
+            locks
+                .entry(format!("{}/{}", repo.owner, repo.name))
+                .or_default()
+                .clone()
+        };
+        let _repo_guard = repo_lock.lock_owned().await;
+
+        // Hashing and writing blobs blocks: keep it off the async workers
         let config = self.config.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             let repo = open_repo_by_name(&config, &repo.owner, &repo.name)?;

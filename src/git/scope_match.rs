@@ -9,6 +9,7 @@
 //! - `*` matches any run of characters within a single segment (never a `/`)
 //! - `**` matches any run of characters across segments (including `/` and empty)
 //! - every other character, including regex metacharacters, is literal
+//! - in a list, a pattern starting with `!` excludes what it matches
 //!
 //! The tests carry a differential corpus whose expected verdicts are the TS
 //! matcher's, so the two implementations cannot drift without a test failing.
@@ -56,10 +57,20 @@ fn glob_match(p: &[char], v: &[char]) -> bool {
     false
 }
 
-/// Whether any glob in the list matches the value. An empty list matches nothing,
-/// so a caller narrowed to zero patterns fails closed.
+/// Whether the list allows the value: some pattern matches it and no exclusion does.
+///
+/// A pattern starting with `!` is an exclusion (`!.ci/**`), so
+/// `["**", "!.ci/**"]` allows everything outside `.ci/`. A list with no
+/// inclusion, empty included, matches nothing, so a caller narrowed to zero
+/// patterns fails closed.
 pub fn matches_any_glob(patterns: &[String], value: &str) -> bool {
-    patterns.iter().any(|pattern| matches_glob(pattern, value))
+    let (excluded, included): (Vec<&String>, Vec<&String>) = patterns
+        .iter()
+        .partition(|pattern| pattern.starts_with('!'));
+    included.iter().any(|pattern| matches_glob(pattern, value))
+        && !excluded
+            .iter()
+            .any(|pattern| matches_glob(&pattern[1..], value))
 }
 
 /// A ref update and the repo-relative paths its new objects change.
@@ -186,6 +197,33 @@ mod tests {
         assert!(!matches_any_glob(&["a".into(), "b".into()], "c"));
         // an empty list matches nothing, so a narrowed-to-zero caller fails closed
         assert!(!matches_any_glob(&[], "anything"));
+    }
+
+    #[test]
+    fn exclusions_carve_out_of_the_inclusions() {
+        // The same corpus runs against arbor-api's matchesAnyGlob
+        let job: Vec<String> = ["**", "!.*", "!.*/**", "!OWNERS", "!**/OWNERS"]
+            .map(String::from)
+            .to_vec();
+        for (path, allowed) in [
+            ("index.html", true),
+            ("site/a/b.css", true),
+            ("site/.well-known/x", true),
+            (".env", false),
+            (".ci/deploy.yml", false),
+            ("OWNERS", false),
+            ("docs/OWNERS", false),
+            ("docs/NOT_OWNERS", true),
+        ] {
+            assert_eq!(matches_any_glob(&job, path), allowed, "{path}");
+        }
+        // `**/` needs at least one directory, so the root file is its own pattern
+        assert!(matches_any_glob(
+            &["**".into(), "!**/OWNERS".into()],
+            "OWNERS"
+        ));
+        // exclusions alone allow nothing
+        assert!(!matches_any_glob(&["!.ci/**".into()], "index.html"));
     }
 
     #[test]

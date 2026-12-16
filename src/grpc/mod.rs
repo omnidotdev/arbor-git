@@ -1,3 +1,3 @@
 mod service;
 
-pub use service::{GitServiceImpl, MAX_DECODING_MESSAGE_BYTES};
+pub use service::{GitServiceImpl, MAX_CONCURRENT_COMMITS};

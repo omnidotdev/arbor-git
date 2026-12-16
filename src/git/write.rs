@@ -1,13 +1,19 @@
 //! Write a commit of file changes straight onto a branch, without a push.
 //!
 //! The caller (arbor-api) authorizes the write; this module only does the git
-//! work safely: it validates every path before writing any object, builds the
-//! new tree from the parent commit's tree, and moves the branch with an atomic
-//! compare-and-swap ref transaction. No hooks run.
+//! work safely: it validates every path and checks the branch before building
+//! anything, builds the new tree from the parent commit's tree in memory, and
+//! writes the objects to the repository only while holding the branch lock
+//! with the compare-and-swap already verified. A refused or lost write leaves
+//! no object behind. Every update is a fast-forward of the branch. No hooks run.
 
 use std::collections::BTreeSet;
 
+use std::time::Duration;
+
 use gix::ObjectId;
+use gix::lock::acquire::Fail;
+use gix::objs::Write as _;
 use gix::objs::tree::EntryKind;
 use gix::refs::Target;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
@@ -25,6 +31,10 @@ pub const MAX_COMMIT_FILE_BYTES: usize = 1_048_576;
 
 /// Longest repo-relative path a commit may touch, in bytes
 pub const MAX_COMMIT_PATH_BYTES: usize = 4096;
+
+/// Most content one commit may carry across all its files, in bytes (3 MiB).
+/// Keeps every request inside the gRPC default 4 MiB message limit
+pub const MAX_COMMIT_TOTAL_BYTES: usize = 3 * 1_048_576;
 
 /// What happens to one file.
 pub enum FileChange {
@@ -59,7 +69,8 @@ pub struct CommitFilesInput {
     /// The commit whose tree the changes apply to, and the new commit's parent
     pub parent_oid: String,
     /// `None` creates the branch (refused if it exists); `Some` requires the
-    /// branch to point at this commit
+    /// branch to point at this commit, which must also be `parent_oid`, so an
+    /// update is always a fast-forward
     pub expected_ref_oid: Option<String>,
     pub message: String,
     /// Author and committer; a zero timestamp means now
@@ -101,6 +112,9 @@ impl CommitFilesOutcome {
     }
 }
 
+/// How long to wait for the branch lock before reporting it busy
+const REF_LOCK_WAIT: Duration = Duration::from_millis(100);
+
 fn invalid(message: impl Into<String>) -> GitError {
     GitError::InvalidArgument(message.into())
 }
@@ -110,17 +124,22 @@ fn invalid(message: impl Into<String>) -> GitError {
 /// The new tree is the parent commit's tree with every change applied: blobs
 /// are written, nested trees created or updated, deleted entries removed, and
 /// directories left empty dropped. A new file gets mode 100644 and a replaced
-/// regular file keeps its mode. The branch moves through one ref transaction
-/// whose expected previous value is the compare-and-swap, so a concurrent
-/// writer can never be overwritten.
+/// regular file keeps its mode.
+///
+/// The branch is checked before anything is built, and the objects are built
+/// in memory. They reach the repository only after the ref transaction holds
+/// the branch lock and has verified the expected previous value, so a request
+/// that is refused, or that loses a race to a concurrent writer, writes no
+/// object and moves nothing.
 ///
 /// # Errors
 ///
 /// [`GitError::InvalidArgument`] for a malformed request (caps, paths, branch
-/// name, oids, author or message) or a change the parent tree cannot take,
-/// all checked before any object is written. [`GitError::ObjectNotFound`]
-/// when `parent_oid` names no commit in the repository.
-/// [`GitError::RefLocked`] when the branch lock cannot be taken.
+/// name, oids, a parent that is not the expected head, author or message) or a
+/// change the parent tree cannot take, all checked before any object is
+/// written. [`GitError::ObjectNotFound`] when `parent_oid` names no commit in
+/// the repository. [`GitError::RefLocked`] when the branch lock cannot be
+/// taken.
 #[instrument(skip_all, fields(branch = %input.branch, files = input.files.len()))]
 pub fn commit_files(
     repo: &gix::Repository,
@@ -135,6 +154,25 @@ pub fn commit_files(
         .as_deref()
         .map(|oid| parse_oid(repo, oid, "expected_ref_oid"))
         .transpose()?;
+    if expected.is_some_and(|expected| expected != parent) {
+        return Err(invalid(
+            "parent_oid must be expected_ref_oid: an update only fast-forwards the branch",
+        ));
+    }
+
+    // Refuse a stale request before building anything
+    let current = repo
+        .try_find_reference(ref_name.as_str())
+        .map_err(|e| GitError::Gix(e.to_string()))?
+        .map(|reference| reference.target().try_id().map(ToOwned::to_owned));
+    match (expected, current) {
+        (None, Some(_)) => return Ok(CommitFilesOutcome::RefExists),
+        (Some(_), None) => return Ok(CommitFilesOutcome::RefMoved),
+        (Some(expected), Some(current)) if current != Some(expected) => {
+            return Ok(CommitFilesOutcome::RefMoved);
+        }
+        _ => {}
+    }
 
     let not_found = || GitError::ObjectNotFound {
         oid: input.parent_oid.clone(),
@@ -150,20 +188,22 @@ pub fn commit_files(
         .map_err(|e| GitError::Gix(e.to_string()))?
         .detach();
 
-    // Resolve every change against the parent tree before writing anything
+    // Resolve every change against the parent tree before building anything
     let kinds = input
         .files
         .iter()
         .map(|file| entry_kind(repo, parent_tree_id, file))
         .collect::<Result<Vec<_>>>()?;
 
-    let mut editor = repo
+    // Build in memory: nothing reaches the repository unless the ref moves
+    let mut staged = repo.clone().with_object_memory();
+    let mut editor = staged
         .edit_tree(parent_tree_id)
         .map_err(|e| GitError::Gix(e.to_string()))?;
     for (file, kind) in input.files.iter().zip(kinds) {
         match &file.change {
             FileChange::Write(content) => {
-                let blob = repo
+                let blob = staged
                     .write_blob(content)
                     .map_err(|e| GitError::Gix(e.to_string()))?;
                 editor.upsert(file.path.as_str(), kind, blob)
@@ -200,7 +240,7 @@ pub fn commit_files(
         message: message.into(),
         extra_headers: Vec::new(),
     };
-    let commit_id = repo
+    let commit_id = staged
         .write_object(&commit)
         .map_err(|e| GitError::Gix(e.to_string()))?
         .detach();
@@ -225,12 +265,17 @@ pub fn commit_files(
         deref: false,
     };
 
-    let mut time_buf = gix::date::parse::TimeBuf::default();
-    match repo.edit_references_as([edit], Some(signature.to_ref(&mut time_buf))) {
-        Ok(_) => Ok(CommitFilesOutcome::Committed(commit_id.to_string())),
-        Err(gix::reference::edit::Error::FileTransactionPrepare(err)) => {
+    // Take the branch lock and verify the compare-and-swap first
+    let lock_wait = Fail::AfterDurationWithBackoff(REF_LOCK_WAIT);
+    let transaction = match repo
+        .refs
+        .transaction()
+        .prepare([edit], lock_wait, lock_wait)
+    {
+        Ok(transaction) => transaction,
+        Err(err) => {
             use gix::refs::file::transaction::prepare::Error as Prepare;
-            match err {
+            return match err {
                 Prepare::ReferenceOutOfDate { .. } | Prepare::MustExist { .. } => {
                     Ok(CommitFilesOutcome::RefMoved)
                 }
@@ -239,10 +284,31 @@ pub fn commit_files(
                     reference: ref_name,
                 }),
                 other => Err(GitError::Gix(other.to_string())),
-            }
+            };
         }
-        Err(e) => Err(GitError::Gix(e.to_string())),
+    };
+
+    // Under the lock: persist the staged objects, then move the branch. A
+    // failure here drops the transaction, which releases the lock untouched
+    let objects = staged.objects.take_object_memory().unwrap_or_default();
+    for (id, (kind, data)) in objects.iter() {
+        let written = repo
+            .objects
+            .write_buf(*kind, data)
+            .map_err(|e| GitError::Gix(e.to_string()))?;
+        if written != *id {
+            return Err(GitError::Gix(format!(
+                "object {id} was stored as {written}"
+            )));
+        }
     }
+
+    let mut time_buf = gix::date::parse::TimeBuf::default();
+    transaction
+        .commit(Some(signature.to_ref(&mut time_buf)))
+        .map_err(|e| GitError::Gix(e.to_string()))?;
+
+    Ok(CommitFilesOutcome::Committed(commit_id.to_string()))
 }
 
 /// Check the request's caps, message, author and paths, without the repository
@@ -263,6 +329,20 @@ fn validate_request(input: &CommitFilesInput) -> Result<()> {
     }
     validate_identity(&input.author.name, "name")?;
     validate_identity(&input.author.email, "email")?;
+
+    let total: usize = input
+        .files
+        .iter()
+        .map(|file| match &file.change {
+            FileChange::Write(content) => content.len(),
+            FileChange::Delete => 0,
+        })
+        .sum();
+    if total > MAX_COMMIT_TOTAL_BYTES {
+        return Err(invalid(format!(
+            "a commit may carry at most {MAX_COMMIT_TOTAL_BYTES} bytes of content"
+        )));
+    }
 
     let mut paths = BTreeSet::new();
     for file in &input.files {

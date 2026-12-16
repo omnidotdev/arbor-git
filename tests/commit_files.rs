@@ -441,12 +441,14 @@ async fn changes_that_leave_the_tree_as_is_write_nothing() {
 }
 
 #[tokio::test]
-async fn the_tree_is_built_on_the_parent_not_the_branch_tip() {
+async fn an_update_must_build_on_the_expected_head() {
     let f = Fixture::new();
     let svc = f.service();
+    let refs_before = f.refs();
+    let objects_before = f.git(&["count-objects"]);
 
-    // Parent is the root commit while main sits at its child
-    let res = commit(
+    // Building on the root while main sits at its child would rewrite main
+    let err = commit(
         &svc,
         request(
             "main",
@@ -456,11 +458,108 @@ async fn the_tree_is_built_on_the_parent_not_the_branch_tip() {
         ),
     )
     .await
+    .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(f.refs(), refs_before);
+    assert_eq!(f.git(&["count-objects"]), objects_before);
+}
+
+#[tokio::test]
+async fn a_refused_or_locked_commit_writes_no_object() {
+    let f = Fixture::new();
+    let svc = f.service();
+    let refs_before = f.refs();
+    let objects_before = f.git(&["count-objects"]);
+
+    // Stale head, existing branch: refused before anything is built
+    let res = commit(
+        &svc,
+        request("main", &f.root, Some(&f.root), vec![write("x.txt", b"x")]),
+    )
+    .await
     .unwrap();
-    assert_eq!(res.status, "committed");
-    assert_eq!(f.git(&["rev-parse", "main^"]), f.root);
-    assert_eq!(f.mode("main", "bin"), None);
-    assert_eq!(f.cat("main", "only.txt"), "o");
+    assert_eq!(res.status, "ref-moved");
+    let res = commit(
+        &svc,
+        request("main", &f.main, None, vec![write("x.txt", b"x")]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status, "ref-exists");
+
+    // Another writer holds the branch lock after the head check passed: the
+    // staged objects are dropped with the transaction
+    let lock = f.bare.join("refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    let err = commit(
+        &svc,
+        request(
+            "main",
+            &f.main,
+            Some(&f.main),
+            vec![write("x.txt", b"locked")],
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), Code::Aborted);
+    std::fs::remove_file(&lock).unwrap();
+
+    assert_eq!(f.refs(), refs_before);
+    assert_eq!(f.git(&["count-objects"]), objects_before);
+}
+
+#[tokio::test]
+async fn commits_past_the_concurrency_limit_are_refused() {
+    let f = Fixture::new();
+    let svc = GitServiceImpl::with_commit_limit(
+        StorageConfig {
+            base_path: f.storage.path().to_path_buf(),
+            ..Default::default()
+        },
+        0,
+    );
+
+    let err = commit(
+        &svc,
+        request("main", &f.main, Some(&f.main), vec![write("x.txt", b"x")]),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+}
+
+#[tokio::test]
+async fn concurrent_commits_to_one_repository_take_turns() {
+    let f = Fixture::new();
+    let svc = std::sync::Arc::new(f.service());
+
+    let tasks: Vec<_> = (0..4)
+        .map(|i| {
+            let svc = svc.clone();
+            let main = f.main.clone();
+            tokio::spawn(async move {
+                commit(
+                    &svc,
+                    request(
+                        &format!("topic/{i}"),
+                        &main,
+                        None,
+                        vec![write("x.txt", format!("{i}").as_bytes())],
+                    ),
+                )
+                .await
+                .unwrap()
+                .status
+            })
+        })
+        .collect();
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), "committed");
+    }
+    for i in 0..4 {
+        assert_eq!(f.cat(&format!("topic/{i}"), "x.txt"), i.to_string());
+    }
 }
 
 #[tokio::test]
@@ -542,6 +641,15 @@ async fn request_caps_are_enforced() {
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
 
+    // Four 1 MiB files: each within its cap, together over the 3 MiB total
+    let heavy: Vec<_> = (0..4u8)
+        .map(|i| write(&format!("big/{i}.bin"), &vec![i; 1_048_576]))
+        .collect();
+    let err = commit(&svc, request("main", &f.main, Some(&f.main), heavy))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
     let big = vec![0u8; 1_048_577];
     let err = commit(
         &svc,
@@ -601,14 +709,15 @@ async fn bad_oids_branches_and_repositories_are_refused() {
 
     // A well-formed id the repository does not have
     let missing = "0123456789abcdef0123456789abcdef01234567";
-    let err = commit(&svc, request("main", missing, Some(&f.main), files()))
+    // (a new branch, so the fast-forward rule does not refuse it first)
+    let err = commit(&svc, request("fresh", missing, None, files()))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::NotFound);
 
     // An object that is not a commit
     let blob = f.git(&["rev-parse", "main:README.md"]);
-    let err = commit(&svc, request("main", &blob, Some(&f.main), files()))
+    let err = commit(&svc, request("fresh", &blob, None, files()))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::NotFound);
@@ -673,7 +782,7 @@ async fn a_zero_timestamp_means_now() {
 }
 
 #[tokio::test]
-async fn the_server_accepts_a_request_over_the_default_message_limit() {
+async fn the_largest_request_fits_the_default_message_limit() {
     let f = Fixture::new();
     let incoming =
         tonic::transport::server::TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -692,8 +801,9 @@ async fn the_server_accepts_a_request_over_the_default_message_limit() {
         arbor_git::proto::git_service_client::GitServiceClient::connect(format!("http://{addr}"))
             .await
             .unwrap();
-    // Six full-size files: over tonic's 4 MiB default, well under the cap
-    let files = (0..6u8)
+    // Three full-size files: the most content a commit may carry, through
+    // the real transport at tonic's default 4 MiB limit
+    let files = (0..3u8)
         .map(|i| write(&format!("big/{i}.bin"), &vec![i; 1_048_576]))
         .collect();
     let res = client
@@ -702,7 +812,7 @@ async fn the_server_accepts_a_request_over_the_default_message_limit() {
         .unwrap()
         .into_inner();
     assert_eq!(res.status, "committed");
-    assert_eq!(f.git(&["cat-file", "-s", "main:big/5.bin"]), "1048576");
+    assert_eq!(f.git(&["cat-file", "-s", "main:big/2.bin"]), "1048576");
 
     server.abort();
 }
