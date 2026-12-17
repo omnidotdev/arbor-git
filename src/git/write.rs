@@ -26,15 +26,26 @@ use super::{GitError, Result};
 /// Most files one commit may change
 pub const MAX_COMMIT_FILES: usize = 100;
 
-/// Largest content one file in a commit may have, in bytes (1 MiB)
-pub const MAX_COMMIT_FILE_BYTES: usize = 1_048_576;
+/// Largest content one file in a commit may have, in bytes (16 MiB, room for
+/// a large lockfile)
+pub const MAX_COMMIT_FILE_BYTES: usize = 16 * 1_048_576;
 
 /// Longest repo-relative path a commit may touch, in bytes
 pub const MAX_COMMIT_PATH_BYTES: usize = 4096;
 
-/// Most content one commit may carry across all its files, in bytes (3 MiB).
-/// Keeps every request inside the gRPC default 4 MiB message limit
-pub const MAX_COMMIT_TOTAL_BYTES: usize = 3 * 1_048_576;
+/// Most content one commit may carry across all its files, in bytes (24 MiB)
+pub const MAX_COMMIT_TOTAL_BYTES: usize = 24 * 1_048_576;
+
+/// Largest gRPC message the service decodes, in bytes (32 MiB): the largest
+/// commit's content plus room for its paths, message and envelope
+pub const MAX_GRPC_MESSAGE_BYTES: usize = 32 * 1_048_576;
+
+// The largest well-formed commit (every byte of content, every path at its
+// longest) must fit one message with room left for the message and envelope
+const _: () = assert!(
+    MAX_COMMIT_TOTAL_BYTES + MAX_COMMIT_FILES * MAX_COMMIT_PATH_BYTES + 1_048_576
+        <= MAX_GRPC_MESSAGE_BYTES
+);
 
 /// What happens to one file.
 pub enum FileChange {

@@ -5,6 +5,7 @@ use tonic::transport::Server as TonicServer;
 use tracing::{error, info};
 
 use crate::git::StorageConfig;
+use crate::git::write::MAX_GRPC_MESSAGE_BYTES;
 use crate::grpc::GitServiceImpl;
 use crate::proto::git_service_server::GitServiceServer;
 
@@ -46,11 +47,14 @@ impl ServerConfig {
     }
 }
 
-/// The gRPC git service over `storage`, at tonic's default 4 MiB request
-/// limit, which every `CommitFiles` request fits (see
+/// The gRPC git service over `storage`.
+///
+/// It decodes messages up to [`MAX_GRPC_MESSAGE_BYTES`], above tonic's default
+/// 4 MiB, so the largest `CommitFiles` request fits (see
 /// [`crate::git::write::MAX_COMMIT_TOTAL_BYTES`])
 pub fn git_service(storage: StorageConfig) -> GitServiceServer<GitServiceImpl> {
     GitServiceServer::new(GitServiceImpl::new(storage))
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
 }
 
 /// State shared with HTTP handlers
