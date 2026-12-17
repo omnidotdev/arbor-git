@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use arbor_git::StorageConfig;
+use arbor_git::git::write::{
+    MAX_COMMIT_FILE_BYTES, MAX_COMMIT_FILES, MAX_COMMIT_PATH_BYTES, MAX_COMMIT_TOTAL_BYTES,
+    MAX_GRPC_MESSAGE_BYTES,
+};
 use arbor_git::grpc::GitServiceImpl;
 use arbor_git::proto::git_service_server::GitService as _;
 use arbor_git::proto::{
@@ -641,16 +645,16 @@ async fn request_caps_are_enforced() {
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
 
-    // Four 1 MiB files: each within its cap, together over the 3 MiB total
-    let heavy: Vec<_> = (0..4u8)
-        .map(|i| write(&format!("big/{i}.bin"), &vec![i; 1_048_576]))
+    // Two full-size files: each within its cap, together over the total
+    let heavy: Vec<_> = (0..2u8)
+        .map(|i| write(&format!("big/{i}.bin"), &vec![i; MAX_COMMIT_FILE_BYTES]))
         .collect();
     let err = commit(&svc, request("main", &f.main, Some(&f.main), heavy))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
 
-    let big = vec![0u8; 1_048_577];
+    let big = vec![0u8; MAX_COMMIT_FILE_BYTES + 1];
     let err = commit(
         &svc,
         request("main", &f.main, Some(&f.main), vec![write("big.bin", &big)]),
@@ -691,13 +695,22 @@ async fn request_caps_are_enforced() {
             "main",
             &tip,
             Some(&tip),
-            vec![write("max.bin", &vec![7u8; 1_048_576])],
+            vec![write("max.bin", &vec![7u8; MAX_COMMIT_FILE_BYTES])],
         ),
     )
     .await
     .unwrap();
     assert_eq!(res.status, "committed");
-    assert_eq!(f.git(&["cat-file", "-s", "main:max.bin"]), "1048576");
+    assert_eq!(
+        f.git(&["cat-file", "-s", "main:max.bin"]),
+        MAX_COMMIT_FILE_BYTES.to_string()
+    );
+}
+
+#[test]
+fn caps_take_a_large_lockfile() {
+    assert_eq!(MAX_COMMIT_FILE_BYTES, 16 * 1024 * 1024);
+    assert_eq!(MAX_COMMIT_TOTAL_BYTES, 24 * 1024 * 1024);
 }
 
 #[tokio::test]
@@ -781,9 +794,8 @@ async fn a_zero_timestamp_means_now() {
     assert_eq!(at, ct);
 }
 
-#[tokio::test]
-async fn the_largest_request_fits_the_default_message_limit() {
-    let f = Fixture::new();
+/// Serve the real gRPC transport over `f`'s storage on a free local port
+fn serve(f: &Fixture) -> (tokio::task::JoinHandle<()>, String) {
     let incoming =
         tonic::transport::server::TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = incoming.local_addr().unwrap();
@@ -791,28 +803,79 @@ async fn the_largest_request_fits_the_default_message_limit() {
         base_path: f.storage.path().to_path_buf(),
         ..Default::default()
     };
-    let server = tokio::spawn(
+    let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(arbor_git::server::git_service(storage))
-            .serve_with_incoming(incoming),
-    );
-
-    let mut client =
-        arbor_git::proto::git_service_client::GitServiceClient::connect(format!("http://{addr}"))
+            .serve_with_incoming(incoming)
             .await
             .unwrap();
-    // Three full-size files: the most content a commit may carry, through
-    // the real transport at tonic's default 4 MiB limit
-    let files = (0..3u8)
-        .map(|i| write(&format!("big/{i}.bin"), &vec![i; 1_048_576]))
-        .collect();
+    });
+    (server, format!("http://{addr}"))
+}
+
+#[tokio::test]
+async fn the_largest_request_fits_the_message_limit() {
+    let f = Fixture::new();
+    let (server, url) = serve(&f);
+    let mut client = arbor_git::proto::git_service_client::GitServiceClient::connect(url)
+        .await
+        .unwrap();
+
+    // The most content a commit may carry, through the real transport: one
+    // full-size file, every other file at the longest path allowed holding one
+    // byte, and one holding the rest of the total
+    let rest = MAX_COMMIT_TOTAL_BYTES - MAX_COMMIT_FILE_BYTES - (MAX_COMMIT_FILES - 2);
+    let mut files = vec![
+        write("big/lock.json", &vec![1u8; MAX_COMMIT_FILE_BYTES]),
+        write("big/rest.bin", &vec![2u8; rest]),
+    ];
+    files.extend((2..MAX_COMMIT_FILES).map(|i| {
+        let prefix = format!("long/{i}/");
+        let path = format!(
+            "{prefix}{}",
+            "p".repeat(MAX_COMMIT_PATH_BYTES - prefix.len())
+        );
+        write(&path, b"x")
+    }));
     let res = client
         .commit_files(request("main", &f.main, Some(&f.main), files))
         .await
         .unwrap()
         .into_inner();
     assert_eq!(res.status, "committed");
-    assert_eq!(f.git(&["cat-file", "-s", "main:big/2.bin"]), "1048576");
+    assert_eq!(
+        f.git(&["cat-file", "-s", "main:big/lock.json"]),
+        MAX_COMMIT_FILE_BYTES.to_string()
+    );
+    assert_eq!(
+        f.git(&["cat-file", "-s", "main:big/rest.bin"]),
+        rest.to_string()
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_request_over_the_message_limit_is_refused_untouched() {
+    let f = Fixture::new();
+    let (server, url) = serve(&f);
+    let mut client = arbor_git::proto::git_service_client::GitServiceClient::connect(url)
+        .await
+        .unwrap();
+    let refs_before = f.refs();
+
+    // Three files that together pass the message limit: the transport refuses
+    // the message before the service sees it
+    let size = MAX_GRPC_MESSAGE_BYTES / 3 + 1;
+    let files = (0..3u8)
+        .map(|i| write(&format!("big/{i}.bin"), &vec![i; size]))
+        .collect();
+    let err = client
+        .commit_files(request("main", &f.main, Some(&f.main), files))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::OutOfRange);
+    assert_eq!(f.refs(), refs_before);
 
     server.abort();
 }
