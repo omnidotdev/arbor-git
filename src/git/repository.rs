@@ -16,7 +16,7 @@ impl RepositoryService {
     /// Initialize a new bare repository
     #[instrument(skip(self))]
     pub fn init(&self, owner: &str, name: &str, default_branch: Option<&str>) -> Result<String> {
-        let path = self.config.repo_path(owner, name);
+        let path = self.config.repo_path(owner, name)?;
 
         if path.exists() {
             return Err(GitError::RepositoryExists {
@@ -53,8 +53,9 @@ impl RepositoryService {
 
     /// Check if a repository exists
     pub fn exists(&self, owner: &str, name: &str) -> bool {
-        let path = self.config.repo_path(owner, name);
-        path.exists() && path.join("HEAD").exists()
+        self.config
+            .repo_path(owner, name)
+            .is_ok_and(|path| path.exists() && path.join("HEAD").exists())
     }
 
     /// Delete a repository
@@ -80,12 +81,12 @@ impl RepositoryService {
         new_owner: &str,
         new_name: &str,
     ) -> Result<bool> {
+        let old_path = self.config.repo_path(owner, name)?;
+        let new_path = self.config.repo_path(new_owner, new_name)?;
+
         if owner == new_owner && name == new_name {
             return Ok(true);
         }
-
-        let old_path = self.config.repo_path(owner, name);
-        let new_path = self.config.repo_path(new_owner, new_name);
 
         if !old_path.exists() || new_path.exists() {
             return Ok(false);
@@ -110,7 +111,7 @@ impl RepositoryService {
 
     /// Delete a repository
     pub fn delete(&self, owner: &str, name: &str) -> Result<bool> {
-        let path = self.config.repo_path(owner, name);
+        let path = self.config.repo_path(owner, name)?;
 
         if !path.exists() {
             return Ok(false);
@@ -132,7 +133,7 @@ impl RepositoryService {
     /// On-disk size of a repository in bytes (every file under its bare
     /// directory), the figure storage limits are measured against
     pub fn size(&self, owner: &str, name: &str) -> Result<u64> {
-        let path = self.config.repo_path(owner, name);
+        let path = self.config.repo_path(owner, name)?;
 
         if !path.exists() {
             return Err(GitError::RepositoryNotFound {
@@ -147,7 +148,7 @@ impl RepositoryService {
     /// Get repository info
     #[instrument(skip(self))]
     pub fn get_info(&self, owner: &str, name: &str) -> Result<RepositoryInfo> {
-        let path = self.config.repo_path(owner, name);
+        let path = self.config.repo_path(owner, name)?;
 
         if !path.exists() {
             return Err(GitError::RepositoryNotFound {
@@ -359,5 +360,92 @@ mod tests {
 
         assert!(service.delete("testowner", "testrepo").unwrap());
         assert!(!service.exists("testowner", "testrepo"));
+    }
+
+    /// A storage base holding two owners' repositories, plus a file beside the
+    /// base that a traversal would reach
+    fn two_owners() -> (tempfile::TempDir, RepositoryService) {
+        let temp = tempdir().unwrap();
+        let base = temp.path().join("repos");
+        let service = RepositoryService::new(StorageConfig {
+            base_path: base,
+            ..Default::default()
+        });
+        service.init("alice", "site", Some("main")).unwrap();
+        service.init("bob", "site", Some("main")).unwrap();
+        fs::write(temp.path().join("outside.git"), "keep").unwrap();
+        (temp, service)
+    }
+
+    fn assert_untouched(temp: &Path, service: &RepositoryService) {
+        assert!(service.exists("alice", "site"));
+        assert!(service.exists("bob", "site"));
+        assert!(temp.join("outside.git").exists());
+    }
+
+    #[test]
+    fn delete_never_reaches_outside_the_owner_directory() {
+        let (temp, service) = two_owners();
+
+        for (owner, name) in [
+            ("alice", "../bob/site"),
+            ("alice/../bob", "site"),
+            ("..", "outside"),
+            ("alice", ".."),
+            ("", "site"),
+            ("alice", ""),
+            ("/", "tmp"),
+            ("alice", "..\\bob"),
+        ] {
+            assert!(
+                matches!(
+                    service.delete(owner, name),
+                    Err(GitError::InvalidArgument(_))
+                ),
+                "delete({owner:?}, {name:?}) should be refused"
+            );
+            assert_untouched(temp.path(), &service);
+        }
+
+        // A plain delete still works and leaves the neighbor alone
+        assert!(service.delete("alice", "site").unwrap());
+        assert!(!service.exists("alice", "site"));
+        assert!(service.exists("bob", "site"));
+    }
+
+    #[test]
+    fn init_rename_relocate_and_size_refuse_traversal_paths() {
+        let (temp, service) = two_owners();
+
+        assert!(matches!(
+            service.init("..", "escape", None),
+            Err(GitError::InvalidArgument(_))
+        ));
+        assert!(!temp.path().join("escape.git").exists());
+
+        assert!(matches!(
+            service.rename("alice", "site", "../../escape"),
+            Err(GitError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            service.relocate("alice", "site", "../bob", "site"),
+            Err(GitError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            service.relocate("../bob", "site", "alice", "taken"),
+            Err(GitError::InvalidArgument(_))
+        ));
+        // Not even the no-op shortcut accepts an unsafe path
+        assert!(matches!(
+            service.relocate("..", "x", "..", "x"),
+            Err(GitError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            service.size("alice", "../bob/site"),
+            Err(GitError::InvalidArgument(_))
+        ));
+        assert!(!service.exists("alice", "../bob/site"));
+
+        assert_untouched(temp.path(), &service);
     }
 }
