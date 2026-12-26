@@ -341,6 +341,22 @@ async fn merge_change(
     }
 }
 
+/// Refuse a repository whose owner or name fails [`crate::git::check_repository`],
+/// so no RPC ever acts on a path outside that owner's directory
+fn checked_repository(repo: RepositoryPath) -> Result<RepositoryPath, Status> {
+    crate::git::check_repository(&repo.owner, &repo.name).map_err(|e| path_status(&e))?;
+    Ok(repo)
+}
+
+/// Map an error from building a repository path to a gRPC status: a refused
+/// owner or name is `INVALID_ARGUMENT`, anything else `INTERNAL`
+fn path_status(err: &GitError) -> Status {
+    match err {
+        GitError::InvalidArgument(_) => Status::invalid_argument(err.to_string()),
+        _ => Status::internal(err.to_string()),
+    }
+}
+
 /// Map a storage-layer error to a gRPC status. A missing repository, ref,
 /// object or path is `NOT_FOUND`, so a caller can tell "absent" apart from a
 /// failure; anything else is `INTERNAL`
@@ -351,6 +367,7 @@ fn git_error_status(err: &GitError) -> Status {
         | GitError::ObjectNotFound { .. }
         | GitError::InvalidRef { .. } => Status::not_found(err.to_string()),
         GitError::RepositoryExists { .. } => Status::already_exists(err.to_string()),
+        GitError::InvalidArgument(_) => Status::invalid_argument(err.to_string()),
         _ => Status::internal(err.to_string()),
     }
 }
@@ -360,7 +377,9 @@ fn git_error_status(err: &GitError) -> Status {
 /// repository or ref is `NOT_FOUND`, anything else `INTERNAL`
 fn ref_error_status(err: &GitError) -> Status {
     match err {
-        GitError::InvalidRef { .. } => Status::invalid_argument(err.to_string()),
+        GitError::InvalidArgument(_) | GitError::InvalidRef { .. } => {
+            Status::invalid_argument(err.to_string())
+        }
         GitError::RepositoryNotFound { .. } | GitError::RefNotFound { .. } => {
             Status::not_found(err.to_string())
         }
@@ -638,7 +657,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         let default_branch = if req.default_branch.is_empty() {
             None
@@ -672,7 +692,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self.repo_service.delete(&repo.owner, &repo.name) {
             Ok(deleted) => Ok(Response::new(DeleteRepositoryResponse { deleted })),
@@ -688,7 +709,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         let exists = self.repo_service.exists(&repo.owner, &repo.name);
         Ok(Response::new(RepositoryExistsResponse { exists }))
@@ -702,7 +724,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         // An empty new owner keeps the current one (a plain rename)
         let new_owner = if req.new_owner.is_empty() {
@@ -710,6 +733,7 @@ impl git_service_server::GitService for GitServiceImpl {
         } else {
             req.new_owner.as_str()
         };
+        crate::git::check_repository(new_owner, &req.new_name).map_err(|e| path_status(&e))?;
         match self
             .repo_service
             .relocate(&repo.owner, &repo.name, new_owner, &req.new_name)
@@ -727,7 +751,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self.repo_service.get_info(&repo.owner, &repo.name) {
             Ok(info) => Ok(Response::new(RepositoryInfo {
@@ -754,7 +779,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         let size_bytes = self
             .repo_service
@@ -774,7 +800,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         // Only a remote whose host resolves to public addresses, pinned to the
         // vetted address with redirects and proxies off, so no caller can use
@@ -783,7 +810,10 @@ impl git_service_server::GitService for GitServiceImpl {
             .await
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-        let repo_path = self.config.repo_path(&repo.owner, &repo.name);
+        let repo_path = self
+            .config
+            .repo_path(&repo.owner, &repo.name)
+            .map_err(|e| path_status(&e))?;
         clone_repository(
             &repo_path,
             &remote.url,
@@ -815,7 +845,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         let filter_type = match req.filter_type {
             1 => Some(InternalRefType::Branch),
@@ -864,7 +895,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self
             .ref_service
@@ -883,7 +915,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self
             .ref_service
@@ -910,7 +943,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self
             .ref_service
@@ -929,7 +963,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self
             .ref_service
@@ -948,7 +983,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         // Convert protobuf signature to internal type if provided
         let tagger = req.tagger.as_ref().map(|t| crate::git::refs::GitSignature {
@@ -987,7 +1023,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self
             .ref_service
@@ -1006,9 +1043,13 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
-        let repo_path = self.config.repo_path(&repo.owner, &repo.name);
+        let repo_path = self
+            .config
+            .repo_path(&repo.owner, &repo.name)
+            .map_err(|e| path_status(&e))?;
         let recorded = record_merge_intent(&repo_path, &req.change_id, &req.oid).await?;
 
         Ok(Response::new(RecordMergeIntentResponse { recorded }))
@@ -1022,7 +1063,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
         let author = req
             .author
             .ok_or_else(|| Status::invalid_argument("author required"))?;
@@ -1109,9 +1151,13 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
-        let repo_path = self.config.repo_path(&repo.owner, &repo.name);
+        let repo_path = self
+            .config
+            .repo_path(&repo.owner, &repo.name)
+            .map_err(|e| path_status(&e))?;
         let base = merge_base(&repo_path, &req.ref_a, &req.ref_b).await?;
 
         Ok(Response::new(GetMergeBaseResponse {
@@ -1128,7 +1174,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self
             .commit_service
@@ -1149,7 +1196,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         let limit = if req.limit == 0 {
             None
@@ -1194,7 +1242,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         let limit = if req.limit == 0 {
             None
@@ -1235,7 +1284,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         let path = if req.path.is_empty() {
             None
@@ -1290,7 +1340,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self
             .tree_service
@@ -1333,7 +1384,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         // First resolve path to blob oid
         let blob_data = self
@@ -1366,7 +1418,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self.diff_service.diff_commits(
             &repo.owner,
@@ -1426,7 +1479,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         let context = if req.context_lines == 0 {
             3
@@ -1494,9 +1548,13 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
-        let repo_path = self.config.repo_path(&repo.owner, &repo.name);
+        let repo_path = self
+            .config
+            .repo_path(&repo.owner, &repo.name)
+            .map_err(|e| path_status(&e))?;
         // Landing is always fast-forward only; fast_forward_only is accepted
         // for wire compatibility and changes nothing
         let (sha, mode) = merge_change(&repo_path, &req.commit_oid, &req.target_branch).await?;
@@ -1512,7 +1570,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         let author = req.author.map_or_else(
             || crate::git::commits::GitActor {
@@ -1570,7 +1629,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self
             .ops_service
@@ -1607,7 +1667,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         let mut new_commits = Vec::new();
         let mut all_conflicts = Vec::new();
@@ -1663,8 +1724,12 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("missing repository"))?;
-        let repo_path = self.config.repo_path(&repo.owner, &repo.name);
+            .ok_or_else(|| Status::invalid_argument("missing repository"))
+            .and_then(checked_repository)?;
+        let repo_path = self
+            .config
+            .repo_path(&repo.owner, &repo.name)
+            .map_err(|e| path_status(&e))?;
         let data = run_advertise_refs(&repo_path, &req.service).await?;
         Ok(Response::new(AdvertiseRefsResponse { data }))
     }
@@ -1689,12 +1754,16 @@ impl git_service_server::GitService for GitServiceImpl {
         let repo = match init {
             Req::Init(init) => init
                 .repository
-                .ok_or_else(|| Status::invalid_argument("missing repository"))?,
+                .ok_or_else(|| Status::invalid_argument("missing repository"))
+                .and_then(checked_repository)?,
             Req::Data(_) => {
                 return Err(Status::invalid_argument("first message must be init"));
             }
         };
-        let repo_path = self.config.repo_path(&repo.owner, &repo.name);
+        let repo_path = self
+            .config
+            .repo_path(&repo.owner, &repo.name)
+            .map_err(|e| path_status(&e))?;
 
         // Feed subsequent request chunks to git's stdin
         let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>(16);
@@ -1739,8 +1808,12 @@ impl git_service_server::GitService for GitServiceImpl {
         };
         let repo = init
             .repository
-            .ok_or_else(|| Status::invalid_argument("missing repository"))?;
-        let repo_path = self.config.repo_path(&repo.owner, &repo.name);
+            .ok_or_else(|| Status::invalid_argument("missing repository"))
+            .and_then(checked_repository)?;
+        let repo_path = self
+            .config
+            .repo_path(&repo.owner, &repo.name)
+            .map_err(|e| path_status(&e))?;
 
         // A `*_confined` dimension carries its patterns; leave the other unconfined
         let ref_patterns = init.ref_confined.then_some(init.ref_patterns);
@@ -1802,7 +1875,8 @@ impl git_service_server::GitService for GitServiceImpl {
         let req = request.into_inner();
         let repo = req
             .repository
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| Status::invalid_argument("repository required"))
+            .and_then(checked_repository)?;
 
         match self
             .ops_service
@@ -1922,7 +1996,7 @@ mod pack_tests {
         RepositoryService::new(config.clone())
             .init("owner", "repo", Some("main"))
             .unwrap();
-        let bare = config.repo_path("owner", "repo");
+        let bare = config.repo_path("owner", "repo").unwrap();
 
         // Create a commit in a work tree and push it into the bare repository
         let work = tempdir().unwrap();
@@ -1997,7 +2071,7 @@ mod pack_tests {
         RepositoryService::new(config.clone())
             .init("owner", "repo", Some("main"))
             .unwrap();
-        let bare = config.repo_path("owner", "repo");
+        let bare = config.repo_path("owner", "repo").unwrap();
 
         let work = tempdir().unwrap();
         git(&["init", "-q", "-b", "main", "."], work.path());
@@ -2042,7 +2116,7 @@ mod pack_tests {
         RepositoryService::new(config.clone())
             .init("owner", "repo", Some("main"))
             .unwrap();
-        let bare = config.repo_path("owner", "repo");
+        let bare = config.repo_path("owner", "repo").unwrap();
 
         // Seed a commit so there is a ref to advertise
         let work = tempdir().unwrap();
@@ -2083,7 +2157,7 @@ mod pack_tests {
         RepositoryService::new(config.clone())
             .init("owner", "repo", Some("main"))
             .unwrap();
-        let bare = config.repo_path("owner", "repo");
+        let bare = config.repo_path("owner", "repo").unwrap();
 
         // an unknown service is refused, not spawned
         assert!(run_advertise_refs(&bare, "frob-pack").await.is_err());
@@ -2866,5 +2940,91 @@ mod routed_operation_tests {
             .err()
             .unwrap();
         assert_eq!(blob.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn rpcs_refuse_traversal_paths_as_invalid_argument() {
+        let storage = tempdir().unwrap();
+        let base = storage.path().join("repos");
+        let svc = service(&base);
+        RepositoryService::new(StorageConfig {
+            base_path: base.clone(),
+            ..Default::default()
+        })
+        .init("bob", "site", Some("main"))
+        .unwrap();
+        let bob = base.join("bob/site.git");
+
+        let bad = |owner: &str, name: &str| {
+            Some(RepositoryPath {
+                owner: owner.to_string(),
+                name: name.to_string(),
+            })
+        };
+
+        let delete = svc
+            .delete_repository(Request::new(DeleteRepositoryRequest {
+                repository: bad("o", "../bob/site"),
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(delete.code(), tonic::Code::InvalidArgument);
+
+        let init = svc
+            .init_repository(Request::new(InitRepositoryRequest {
+                repository: bad("..", "escape"),
+                default_branch: String::new(),
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(init.code(), tonic::Code::InvalidArgument);
+        assert!(!storage.path().join("escape.git").exists());
+
+        let rename = svc
+            .rename_repository(Request::new(RenameRepositoryRequest {
+                repository: bad("bob", "site"),
+                new_name: "site".to_string(),
+                new_owner: "../elsewhere".to_string(),
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(rename.code(), tonic::Code::InvalidArgument);
+
+        let exists = svc
+            .repository_exists(Request::new(RepositoryExistsRequest {
+                repository: bad("o/../bob", "site"),
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(exists.code(), tonic::Code::InvalidArgument);
+
+        let tree = svc
+            .get_tree(Request::new(GetTreeRequest {
+                repository: bad("", "site"),
+                r#ref: "main".to_string(),
+                path: String::new(),
+                recursive: false,
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(tree.code(), tonic::Code::InvalidArgument);
+
+        let advertise = svc
+            .advertise_refs(Request::new(AdvertiseRefsRequest {
+                repository: bad("bob", "..\\site"),
+                service: "upload-pack".to_string(),
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(advertise.code(), tonic::Code::InvalidArgument);
+
+        // The neighbor the traversals aimed at is still there
+        assert!(bob.join("HEAD").exists());
     }
 }

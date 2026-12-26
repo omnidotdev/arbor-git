@@ -228,7 +228,7 @@ impl RefService {
                 reference: branch.to_string(),
             })?;
 
-        let head_path = self.config.repo_path(owner, name).join("HEAD");
+        let head_path = self.config.repo_path(owner, name)?.join("HEAD");
         std::fs::write(&head_path, format!("ref: {ref_name}\n"))
             .map_err(|e| GitError::Gix(e.to_string()))?;
 
