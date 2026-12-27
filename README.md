@@ -47,6 +47,12 @@ Configuration is read from the environment (see `.env.local.template`):
 | `GIT_MAX_REPO_SIZE` | `1073741824` | Maximum repository size in bytes (default 1 GiB) |
 | `RUST_LOG` | `arbor_git=info` | Log filter (see [tracing](https://docs.rs/tracing-subscriber)) |
 
+## Storage layout
+
+A repository lives at `{STORAGE_PATH}/{owner}/{name}.git`. The owner `_id` holds repositories stored under their id, `_id/{uuid}.git`, and accepts only lowercase, hyphenated UUIDs as names.
+
+`MoveRepositoryStorage` moves a repository between its owner path and its id path. It waits for running pushes and other writes, answers `BUSY` when they take too long, refuses when both paths exist, and is safe to repeat. Set `dry_run` to see the outcome without changing anything. The waiting is kept in memory, so run only one `arbor-git` process per storage root.
+
 ## Diagnostics
 
 The HTTP server exposes health endpoints:

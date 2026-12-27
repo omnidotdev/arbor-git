@@ -12,6 +12,7 @@ service GitService {
   rpc DeleteRepository(DeleteRepositoryRequest) returns (DeleteRepositoryResponse);
   rpc RepositoryExists(RepositoryExistsRequest) returns (RepositoryExistsResponse);
   rpc RenameRepository(RenameRepositoryRequest) returns (RenameRepositoryResponse);
+  rpc MoveRepositoryStorage(MoveRepositoryStorageRequest) returns (MoveRepositoryStorageResponse);
   rpc GetRepositoryInfo(GetRepositoryInfoRequest) returns (RepositoryInfo);
   rpc GetRepositorySize(GetRepositorySizeRequest) returns (GetRepositorySizeResponse);
   rpc CloneRepository(CloneRepositoryRequest) returns (CloneRepositoryResponse);
@@ -100,6 +101,27 @@ message RenameRepositoryRequest {
 
 message RenameRepositoryResponse {
   bool renamed = 1;
+}
+
+// Move a repository between its owner path and its id path (owner "_id", name
+// its UUID). Exactly one side must be the id path. Safe to repeat
+message MoveRepositoryStorageRequest {
+  RepositoryPath from = 1;
+  RepositoryPath to = 2;
+  bool dry_run = 3;                // answer what a move would do, changing nothing
+}
+
+enum MoveRepositoryStorageOutcome {
+  MOVE_REPOSITORY_STORAGE_OUTCOME_UNSPECIFIED = 0;
+  MOVE_REPOSITORY_STORAGE_OUTCOME_MOVED = 1;
+  MOVE_REPOSITORY_STORAGE_OUTCOME_ALREADY_MOVED = 2;   // only `to` exists
+  MOVE_REPOSITORY_STORAGE_OUTCOME_SOURCE_MISSING = 3;  // neither path exists
+  MOVE_REPOSITORY_STORAGE_OUTCOME_BOTH_EXIST = 4;      // refused, nothing touched
+  MOVE_REPOSITORY_STORAGE_OUTCOME_BUSY = 5;            // in use, try again
+}
+
+message MoveRepositoryStorageResponse {
+  MoveRepositoryStorageOutcome outcome = 1;
 }
 
 message GetRepositoryInfoRequest {
