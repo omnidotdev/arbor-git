@@ -10,13 +10,14 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, instrument};
 
 use crate::git::{
-    GitError, StorageConfig,
+    GitError, ID_OWNER, StorageConfig,
     commits::{CommitService, GitActor},
     diff::DiffService,
+    locks::{InUse, MOVE_WAIT, StorageLocks},
     open_repo_by_name,
     operations::OperationsService,
     refs::{RefService, RefType as InternalRefType},
-    repository::RepositoryService,
+    repository::{MoveOutcome, RepositoryService},
     trees::TreeService,
     write::{CommitFilesInput, FileChange, FileEdit, commit_files},
 };
@@ -32,6 +33,7 @@ use crate::proto::{
     GetRepositoryInfoRequest, GetRepositorySizeRequest, GetRepositorySizeResponse, GetTreeRequest,
     GetTreeResponse, GitSignature, InitRepositoryRequest, InitRepositoryResponse, ListRefsRequest,
     ListRefsResponse, MergeChangeRequest, MergeChangeResponse, MergeRequest, MergeResponse,
+    MoveRepositoryStorageOutcome, MoveRepositoryStorageRequest, MoveRepositoryStorageResponse,
     RebaseRequest, RebaseResponse, ReceivePackRequest, ReceivePackResponse,
     RecordMergeIntentRequest, RecordMergeIntentResponse, Ref, RefType, RenameRepositoryRequest,
     RenameRepositoryResponse, RepositoryExistsRequest, RepositoryExistsResponse, RepositoryInfo,
@@ -45,6 +47,10 @@ pub struct GitServiceImpl {
     commit_slots: Arc<Semaphore>,
     /// One lock per repository, so commits to a repository run one at a time
     commit_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Keeps a repository's directory in place while work runs inside it
+    storage_locks: StorageLocks,
+    /// How long a move waits for that work before answering that it is busy
+    move_wait: std::time::Duration,
     repo_service: RepositoryService,
     ref_service: RefService,
     commit_service: CommitService,
@@ -64,6 +70,8 @@ impl GitServiceImpl {
         Self {
             commit_slots: Arc::new(Semaphore::new(commit_slots)),
             commit_locks: Arc::default(),
+            storage_locks: StorageLocks::default(),
+            move_wait: MOVE_WAIT,
             repo_service: RepositoryService::new(config.clone()),
             ref_service: RefService::new(config.clone()),
             commit_service: CommitService::new(config.clone()),
@@ -72,6 +80,13 @@ impl GitServiceImpl {
             ops_service: OperationsService::new(config.clone()),
             config,
         }
+    }
+
+    /// The service with another limit on how long a move waits
+    #[must_use]
+    pub const fn with_move_wait(mut self, move_wait: std::time::Duration) -> Self {
+        self.move_wait = move_wait;
+        self
     }
 }
 
@@ -84,6 +99,7 @@ fn run_git_pack(
     service: &'static str,
     repo_path: &std::path::Path,
     stdin_rx: mpsc::Receiver<Vec<u8>>,
+    in_use: Option<InUse>,
 ) -> Result<mpsc::Receiver<Result<Vec<u8>, Status>>, Status> {
     if !repo_path.exists() {
         return Err(Status::not_found("repository not found"));
@@ -91,7 +107,7 @@ fn run_git_pack(
 
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg(service).arg("--stateless-rpc").arg(repo_path);
-    spawn_and_stream(cmd, service, stdin_rx)
+    spawn_and_stream(cmd, service, stdin_rx, in_use)
 }
 
 /// Run `receive-pack` through the pre-receive boundary hook: point
@@ -109,6 +125,7 @@ fn run_enforced_receive_pack(
     path_patterns: Option<Vec<String>>,
     protected_ref_patterns: &[String],
     stdin_rx: mpsc::Receiver<Vec<u8>>,
+    in_use: Option<InUse>,
 ) -> Result<mpsc::Receiver<Result<Vec<u8>, Status>>, Status> {
     if !repo_path.exists() {
         return Err(Status::not_found("repository not found"));
@@ -139,17 +156,19 @@ fn run_enforced_receive_pack(
             serde_json::to_string(protected_ref_patterns).unwrap_or_else(|_| "[]".to_string()),
         );
     }
-    spawn_and_stream(cmd, "receive-pack", stdin_rx)
+    spawn_and_stream(cmd, "receive-pack", stdin_rx, in_use)
 }
 
 /// Spawn a prepared git pack command and bridge its stdio to channels: feed the
 /// request chunks to stdin, stream stdout back, and surface a non-zero exit with
 /// its stderr. Shared by the plain and confined runners so the transport is
-/// identical.
+/// identical. `in_use` is held until the process has exited, not just until the
+/// caller stops listening, so the repository never moves under a running push.
 fn spawn_and_stream(
     mut cmd: tokio::process::Command,
     service: &'static str,
     mut stdin_rx: mpsc::Receiver<Vec<u8>>,
+    in_use: Option<InUse>,
 ) -> Result<mpsc::Receiver<Result<Vec<u8>, Status>>, Status> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -188,17 +207,23 @@ fn spawn_and_stream(
     // Stream stdout back concurrently (draining it avoids a pipe-buffer deadlock
     // with stdin), then surface a non-zero exit with its stderr
     tokio::spawn(async move {
+        let _in_use = in_use;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match stdout.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => {
                     if tx.send(Ok(buf[..n].to_vec())).await.is_err() {
+                        // Nobody is listening, but git may still be writing
+                        drop(stdout);
+                        let _ = child.wait().await;
                         return;
                     }
                 }
                 Err(e) => {
                     let _ = tx.send(Err(Status::internal(e.to_string()))).await;
+                    drop(stdout);
+                    let _ = child.wait().await;
                     return;
                 }
             }
@@ -659,6 +684,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         let default_branch = if req.default_branch.is_empty() {
             None
@@ -694,6 +720,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         match self.repo_service.delete(&repo.owner, &repo.name) {
             Ok(deleted) => Ok(Response::new(DeleteRepositoryResponse { deleted })),
@@ -734,6 +761,19 @@ impl git_service_server::GitService for GitServiceImpl {
             req.new_owner.as_str()
         };
         crate::git::check_repository(new_owner, &req.new_name).map_err(|e| path_status(&e))?;
+        // An id names one repository for good, so nothing is renamed to or from one
+        if repo.owner == ID_OWNER || new_owner == ID_OWNER {
+            return Err(Status::invalid_argument("invalid owner"));
+        }
+        let _moving = self
+            .storage_locks
+            .moving(
+                (&repo.owner, &repo.name),
+                (new_owner, &req.new_name),
+                self.move_wait,
+            )
+            .await
+            .ok_or_else(|| Status::aborted("the repository is in use, try again"))?;
         match self
             .repo_service
             .relocate(&repo.owner, &repo.name, new_owner, &req.new_name)
@@ -741,6 +781,51 @@ impl git_service_server::GitService for GitServiceImpl {
             Ok(renamed) => Ok(Response::new(RenameRepositoryResponse { renamed })),
             Err(e) => Err(Status::internal(e.to_string())),
         }
+    }
+
+    #[instrument(skip(self))]
+    async fn move_repository_storage(
+        &self,
+        request: Request<MoveRepositoryStorageRequest>,
+    ) -> Result<Response<MoveRepositoryStorageResponse>, Status> {
+        let req = request.into_inner();
+        let from = req
+            .from
+            .ok_or_else(|| Status::invalid_argument("from required"))
+            .and_then(checked_repository)?;
+        let to = req
+            .to
+            .ok_or_else(|| Status::invalid_argument("to required"))
+            .and_then(checked_repository)?;
+        let from = (from.owner.as_str(), from.name.as_str());
+        let to = (to.owner.as_str(), to.name.as_str());
+
+        let answer = |outcome: MoveRepositoryStorageOutcome| {
+            Ok(Response::new(MoveRepositoryStorageResponse {
+                outcome: outcome as i32,
+            }))
+        };
+        // A dry run changes nothing, so it holds nobody up
+        let _moving = if req.dry_run {
+            None
+        } else {
+            let Some(moving) = self.storage_locks.moving(from, to, self.move_wait).await else {
+                return answer(MoveRepositoryStorageOutcome::Busy);
+            };
+            Some(moving)
+        };
+
+        let outcome = self
+            .repo_service
+            .move_storage(from, to, req.dry_run)
+            .map_err(|e| git_error_status(&e))?;
+        answer(match outcome {
+            MoveOutcome::Moved => MoveRepositoryStorageOutcome::Moved,
+            MoveOutcome::AlreadyMoved => MoveRepositoryStorageOutcome::AlreadyMoved,
+            MoveOutcome::SourceMissing => MoveRepositoryStorageOutcome::SourceMissing,
+            MoveOutcome::BothExist => MoveRepositoryStorageOutcome::BothExist,
+            MoveOutcome::Busy => MoveRepositoryStorageOutcome::Busy,
+        })
     }
 
     #[instrument(skip(self))]
@@ -802,6 +887,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         // Only a remote whose host resolves to public addresses, pinned to the
         // vetted address with redirects and proxies off, so no caller can use
@@ -917,6 +1003,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         match self
             .ref_service
@@ -945,6 +1032,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         match self
             .ref_service
@@ -965,6 +1053,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         match self
             .ref_service
@@ -985,6 +1074,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         // Convert protobuf signature to internal type if provided
         let tagger = req.tagger.as_ref().map(|t| crate::git::refs::GitSignature {
@@ -1025,6 +1115,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         match self
             .ref_service
@@ -1045,6 +1136,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         let repo_path = self
             .config
@@ -1123,9 +1215,13 @@ impl git_service_server::GitService for GitServiceImpl {
         };
         let _repo_guard = repo_lock.lock_owned().await;
 
+        let in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
+
         // Hashing and writing blobs blocks: keep it off the async workers
         let config = self.config.clone();
         let outcome = tokio::task::spawn_blocking(move || {
+            // Released when the commit ends, also after the caller has gone
+            let _in_use = in_use;
             let repo = open_repo_by_name(&config, &repo.owner, &repo.name)?;
             commit_files(&repo, &input)
         })
@@ -1550,6 +1646,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         let repo_path = self
             .config
@@ -1572,6 +1669,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         let author = req.author.map_or_else(
             || crate::git::commits::GitActor {
@@ -1631,6 +1729,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         match self
             .ops_service
@@ -1669,6 +1768,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .repository
             .ok_or_else(|| Status::invalid_argument("repository required"))
             .and_then(checked_repository)?;
+        let _in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         let mut new_commits = Vec::new();
         let mut all_conflicts = Vec::new();
@@ -1778,7 +1878,12 @@ impl git_service_server::GitService for GitServiceImpl {
             }
         });
 
-        let out_rx = run_git_pack("upload-pack", &repo_path, stdin_rx)?;
+        let out_rx = run_git_pack(
+            "upload-pack",
+            &repo_path,
+            stdin_rx,
+            Some(self.storage_locks.in_use(&repo.owner, &repo.name).await),
+        )?;
         let out =
             ReceiverStream::new(out_rx).map(|chunk| chunk.map(|data| UploadPackResponse { data }));
         Ok(Response::new(Box::pin(out)))
@@ -1814,6 +1919,7 @@ impl git_service_server::GitService for GitServiceImpl {
             .config
             .repo_path(&repo.owner, &repo.name)
             .map_err(|e| path_status(&e))?;
+        let in_use = self.storage_locks.in_use(&repo.owner, &repo.name).await;
 
         // A `*_confined` dimension carries its patterns; leave the other unconfined
         let ref_patterns = init.ref_confined.then_some(init.ref_patterns);
@@ -1854,9 +1960,10 @@ impl git_service_server::GitService for GitServiceImpl {
                 path_patterns,
                 &protected_ref_patterns,
                 stdin_rx,
+                Some(in_use),
             )?
         } else {
-            run_git_pack("receive-pack", &repo_path, stdin_rx)?
+            run_git_pack("receive-pack", &repo_path, stdin_rx, Some(in_use))?
         };
         let out =
             ReceiverStream::new(out_rx).map(|chunk| chunk.map(|data| ReceivePackResponse { data }));
@@ -2038,7 +2145,7 @@ mod pack_tests {
         tx.send(req).await.unwrap();
         drop(tx);
 
-        let mut out_rx = run_git_pack("upload-pack", &bare, rx).unwrap();
+        let mut out_rx = run_git_pack("upload-pack", &bare, rx, None).unwrap();
         let mut response = Vec::new();
         while let Some(chunk) = out_rx.recv().await {
             response.extend(chunk.expect("chunk"));
@@ -2051,10 +2158,41 @@ mod pack_tests {
     }
 
     #[tokio::test]
+    async fn a_repository_stays_in_use_until_git_exits_not_until_the_caller_leaves() {
+        let dir = tempdir().unwrap();
+        let done = dir.path().join("done");
+        // Stands in for git: it still has work to do after its output is refused
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("trap '' PIPE; while echo output; do :; done 2>/dev/null; sleep 0.3; touch \"$1\"")
+            .arg("sh")
+            .arg(&done);
+        let locks = StorageLocks::default();
+        let (_tx, stdin_rx) = mpsc::channel(1);
+        let mut out_rx = spawn_and_stream(
+            cmd,
+            "receive-pack",
+            stdin_rx,
+            Some(locks.in_use("alice", "site").await),
+        )
+        .unwrap();
+        out_rx.recv().await.unwrap().unwrap();
+        drop(out_rx);
+
+        assert!(
+            locks
+                .moving(("alice", "site"), ("alice", "other"), MOVE_WAIT)
+                .await
+                .is_some()
+        );
+        assert!(done.exists(), "the process was still running");
+    }
+
+    #[tokio::test]
     async fn upload_pack_rejects_a_missing_repository() {
         let storage = tempdir().unwrap();
         let (_tx, rx) = mpsc::channel(1);
-        let result = run_git_pack("upload-pack", &storage.path().join("nope.git"), rx);
+        let result = run_git_pack("upload-pack", &storage.path().join("nope.git"), rx, None);
         assert!(result.is_err());
     }
 
@@ -2092,7 +2230,7 @@ mod pack_tests {
         tx.send(req).await.unwrap();
         drop(tx);
 
-        let mut out_rx = run_git_pack("upload-pack", &bare, rx).unwrap();
+        let mut out_rx = run_git_pack("upload-pack", &bare, rx, None).unwrap();
         let mut response = Vec::new();
         while let Some(chunk) = out_rx.recv().await {
             // a protocol error surfaces as an Err chunk here (fails the test)

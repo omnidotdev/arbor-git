@@ -1,6 +1,7 @@
 pub mod commits;
 pub mod diff;
 pub mod hook;
+pub mod locks;
 pub mod operations;
 pub mod refs;
 pub mod remote;
@@ -73,6 +74,20 @@ pub type Result<T> = std::result::Result<T, GitError>;
 /// hook; never a valid repository owner
 const HOOKS_DIR: &str = ".arbor-hooks";
 
+/// Owner of every repository stored under its id, `_id/<uuid>.git`, rather than
+/// under its owner's name; never a username
+pub const ID_OWNER: &str = "_id";
+
+/// Whether a name is a UUID in its one canonical spelling (lowercase,
+/// hyphenated), so an id never has two directories
+fn is_repository_id(name: &str) -> bool {
+    name.len() == 36
+        && name.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
 /// Check that a repository owner or name is one plain path segment.
 ///
 /// It must not be empty, `.` or `..`, and must be free of path separators and
@@ -94,12 +109,16 @@ pub fn check_path_segment(kind: &str, segment: &str) -> Result<()> {
 /// Check that an owner and name can address a repository.
 ///
 /// Each must be one plain path segment (see [`check_path_segment`]), and the
-/// owner must not be the hooks directory
+/// owner must not be the hooks directory. Under [`ID_OWNER`] only a canonical
+/// UUID is a name
 pub fn check_repository(owner: &str, name: &str) -> Result<()> {
     check_path_segment("owner", owner)?;
     check_path_segment("name", name)?;
     if owner == HOOKS_DIR {
         return Err(GitError::InvalidArgument("invalid owner".to_string()));
+    }
+    if owner == ID_OWNER && !is_repository_id(name) {
+        return Err(GitError::InvalidArgument("invalid name".to_string()));
     }
     Ok(())
 }
@@ -261,6 +280,37 @@ mod tests {
             config().repo_path(HOOKS_DIR, "pre-receive"),
             Err(GitError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn repo_path_takes_only_canonical_uuids_under_the_id_owner() {
+        let id = "0199f3a2-7c1e-7b52-9d3e-5f8a1b2c3d4e";
+        assert_eq!(
+            config().repo_path(ID_OWNER, id).unwrap(),
+            PathBuf::from(format!("/srv/git/_id/{id}.git"))
+        );
+
+        for bad in [
+            "site",
+            "0199F3A2-7C1E-7B52-9D3E-5F8A1B2C3D4E",
+            "0199f3a27c1e7b529d3e5f8a1b2c3d4e",
+            "0199f3a2-7c1e-7b52-9d3e-5f8a1b2c3d4",
+            "0199f3a2-7c1e-7b52-9d3e-5f8a1b2c3d4e.git",
+            "0199f3a2-7c1e-7b52-9d3e-5f8a1b2c3d4g",
+            "0199f3a2-7c1e-7b52-9d3e/5f8a1b2c3d4e",
+            "..",
+        ] {
+            assert!(
+                matches!(
+                    config().repo_path(ID_OWNER, bad),
+                    Err(GitError::InvalidArgument(_))
+                ),
+                "name {bad:?} should be refused"
+            );
+        }
+
+        // A repository of someone else may still be named like an id
+        assert!(config().repo_path("alice", id).is_ok());
     }
 
     #[test]

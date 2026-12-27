@@ -2,7 +2,23 @@ use std::fs;
 use std::path::Path;
 use tracing::{info, instrument};
 
-use super::{GitError, Result, StorageConfig};
+use super::{GitError, ID_OWNER, Result, StorageConfig};
+
+/// What moving a repository between its owner path and its id path did, or
+/// would do
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveOutcome {
+    /// The directory moved
+    Moved,
+    /// Only the target exists: an earlier move already did it
+    AlreadyMoved,
+    /// Neither path exists
+    SourceMissing,
+    /// Both paths exist, so nothing was touched
+    BothExist,
+    /// Git is still tidying the repository in the background
+    Busy,
+}
 
 pub struct RepositoryService {
     config: StorageConfig,
@@ -58,8 +74,6 @@ impl RepositoryService {
             .is_ok_and(|path| path.exists() && path.join("HEAD").exists())
     }
 
-    /// Delete a repository
-    #[instrument(skip(self))]
     /// Rename a repository within an owner by moving its bare directory.
     ///
     /// Guarded: a no-op when the name is unchanged, and refused (Ok(false)) when
@@ -98,15 +112,67 @@ impl RepositoryService {
         fs::rename(&old_path, &new_path)?;
         info!(from = %old_path.display(), to = %new_path.display(), "Moved repository");
 
-        // Clean up an owner directory the move emptied
-        if owner != new_owner
-            && let Some(parent) = old_path.parent()
-            && parent.read_dir()?.next().is_none()
-        {
-            let _ = fs::remove_dir(parent);
+        if owner != new_owner {
+            remove_emptied_owner(owner, &old_path)?;
         }
 
         Ok(true)
+    }
+
+    /// Move a repository between the path of its owner and the path of its id.
+    ///
+    /// Exactly one side must be under [`ID_OWNER`], so this can never pass a
+    /// repository from one owner to another. Safe to repeat, and refuses rather
+    /// than guesses: with both paths present neither is touched. `dry_run`
+    /// answers without changing anything
+    #[instrument(skip(self))]
+    pub fn move_storage(
+        &self,
+        from: (&str, &str),
+        to: (&str, &str),
+        dry_run: bool,
+    ) -> Result<MoveOutcome> {
+        if (from.0 == ID_OWNER) == (to.0 == ID_OWNER) {
+            return Err(GitError::InvalidArgument(
+                "a move goes between an owner path and an id path".to_string(),
+            ));
+        }
+        let source = self.config.repo_path(from.0, from.1)?;
+        let target = self.config.repo_path(to.0, to.1)?;
+
+        // An unreadable path is an error, never "absent"
+        match (source.try_exists()?, target.try_exists()?) {
+            (false, false) => return Ok(MoveOutcome::SourceMissing),
+            (false, true) => return Ok(MoveOutcome::AlreadyMoved),
+            (true, true) => return Ok(MoveOutcome::BothExist),
+            (true, false) => {}
+        }
+        if is_being_tidied(&source) {
+            return Ok(MoveOutcome::Busy);
+        }
+        if dry_run {
+            return Ok(MoveOutcome::Moved);
+        }
+
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&source, &target)?;
+        // On disk before the caller records the new path
+        for dir in [
+            target.parent(),
+            source.parent(),
+            Some(&*self.config.base_path),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            fs::File::open(dir)?.sync_all()?;
+        }
+        info!(from = %source.display(), to = %target.display(), "Moved repository storage");
+        remove_emptied_owner(from.0, &source)?;
+
+        Ok(MoveOutcome::Moved)
     }
 
     /// Delete a repository
@@ -120,12 +186,7 @@ impl RepositoryService {
         fs::remove_dir_all(&path)?;
         info!(path = %path.display(), "Deleted repository");
 
-        // Clean up empty owner directory
-        if let Some(parent) = path.parent()
-            && parent.read_dir()?.next().is_none()
-        {
-            let _ = fs::remove_dir(parent);
-        }
+        remove_emptied_owner(owner, &path)?;
 
         Ok(true)
     }
@@ -208,6 +269,28 @@ pub struct RepositoryInfo {
     pub branch_count: u32,
     pub tag_count: u32,
     pub head_oid: Option<String>,
+}
+
+/// Remove the directory of an owner whose last repository just left it. The id
+/// directory stays: it belongs to every repository, and one may be arriving
+fn remove_emptied_owner(owner: &str, repo_path: &Path) -> Result<()> {
+    if owner != ID_OWNER
+        && let Some(parent) = repo_path.parent()
+        && parent.read_dir()?.next().is_none()
+    {
+        let _ = fs::remove_dir(parent);
+    }
+    Ok(())
+}
+
+/// Whether git is still collecting garbage in a repository. It can carry on in
+/// the background after the push that started it, recording its process id
+fn is_being_tidied(repo_path: &Path) -> bool {
+    fs::read_to_string(repo_path.join("gc.pid"))
+        .ok()
+        .and_then(|lock| lock.split_whitespace().next()?.parse::<u32>().ok())
+        .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+        .is_some_and(|command| command.starts_with("git"))
 }
 
 /// Set `core.logAllRefUpdates=always` on a bare repository
